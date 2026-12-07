@@ -21,20 +21,28 @@ func newJob(ctx context.Context, cancel context.CancelFunc, progress Progress, d
 }
 
 func (s *Service) start(sessionID, direction, name string, run func(*job) error) (string, error) {
-	dial, err := s.prepare(sessionID)
-	if err != nil {
-		return "", err
+	return s.startWithDialer(Progress{SessionID: sessionID, Direction: direction, Path: name}, nil, run)
+}
+
+func (s *Service) startWithDialer(progress Progress, dial ClientDialer, run func(*job) error) (string, error) {
+	var err error
+	if dial == nil {
+		dial, err = s.prepare(progress.SessionID)
+		if err != nil {
+			return "", err
+		}
 	}
-	scope, err := s.remoteScope(sessionID)
+	scope, err := s.remoteScope(progress.SessionID)
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := newJob(ctx, cancel, Progress{ID: uniqueID(), SessionID: sessionID, Direction: direction, Path: name, Status: "queued"}, dial)
-	if direction == "upload" {
+	progress.ID, progress.Status = uniqueID(), "queued"
+	j := newJob(ctx, cancel, progress, dial)
+	if progress.Direction == "upload" {
 		// Path advances through the current files; the submitted destination must
 		// remain independent from terminal navigation and subsequent uploads.
-		j.progress.Destination = name
+		j.progress.Destination = progress.Path
 	}
 	j.scope = scope
 	s.mu.Lock()

@@ -100,11 +100,25 @@ test('submitted uploads keep their copied destination while a new upload uses th
   emitted.destination = '/srv/changed'
   const next = createUploadRequest(draft.paths, draft.uploadDirectory)
 
-  assert.deepEqual(submitted, { paths: ['/local/dist'], destination: '/srv/release' })
-  assert.deepEqual(next, { paths: ['/local/dist', '/local/new-file'], destination: '/srv/next' })
+  assert.deepEqual(submitted, { paths: ['/local/dist'], destination: '/srv/release', sudo: false })
+  assert.deepEqual(next, { paths: ['/local/dist', '/local/new-file'], destination: '/srv/next', sudo: false })
 
   transferDraftForContext(draft, '/srv/release', '/srv/final', '')
   draft.paths.length = 0
-  assert.deepEqual(submitted, { paths: ['/local/dist'], destination: '/srv/release' })
-  assert.deepEqual(next, { paths: ['/local/dist', '/local/new-file'], destination: '/srv/next' })
+  assert.deepEqual(submitted, { paths: ['/local/dist'], destination: '/srv/release', sudo: false })
+  assert.deepEqual(next, { paths: ['/local/dist', '/local/new-file'], destination: '/srv/next', sudo: false })
+})
+
+
+test('sudo is explicit, isolated per session, and captured on submission', () => {
+  const first = transferDraftForContext(undefined, '/srv/site', '/srv/site', '')
+  const second = transferDraftForContext(undefined, '/srv/other', '/srv/other', '')
+  assert.equal(first.sudo, false)
+  first.sudo = true
+  const submitted = createUploadRequest(['/local/dist'], first.uploadDirectory, first.sudo)
+  first.sudo = false
+  transferDraftForContext(first, '/srv/site', '/root', '')
+  assert.equal(submitted.sudo, true)
+  assert.equal(first.sudo, false)
+  assert.equal(second.sudo, false)
 })

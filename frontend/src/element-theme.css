@@ -95,8 +95,7 @@
 .permission-matrix tbody th { font-weight: 500; color: var(--ui-text); }
 .permission-matrix tbody th small { display: block; font-size: 10px; font-weight: 400; color: #7f91a6; margin-top: 2px; }
 .permission-matrix thead small { font: 11px Menlo,monospace; color: #7f91a6; margin-left: 2px; }
-.permission-matrix .el-checkbox { height: 28px; justify-content: center; }
-.permission-matrix .el-checkbox__inner { width: 16px; height: 16px; } .permission-matrix .el-checkbox__inner:after { left: 5px; top: 2px; }
+.permission-matrix .el-checkbox { --el-checkbox-input-width: 16px; --el-checkbox-input-height: 16px; width: 32px; height: 28px; margin: 0; justify-content: center; }
 .permission-presets { margin-top: 20px; }
 .permission-presets .el-radio-group { display: flex; gap: 8px; width: 100%; }
 .permission-presets .el-radio-button { flex: 1; min-width: 0; }

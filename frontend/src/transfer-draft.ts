@@ -1,5 +1,5 @@
 export interface TransferDraft {
-  direction: 'upload' | 'download'; paths: string[]; uploadDirectory: string;
+  sudo: boolean; direction: 'upload' | 'download'; paths: string[]; uploadDirectory: string;
   downloadPath: string; localDirectory: string; previousDirectory: string; previousWorkingPath: string;
 }
 
@@ -14,12 +14,12 @@ export function transferDraftForContext(existing: TransferDraft | undefined, cur
     return existing
   }
   return {
-    direction: 'upload', paths: [], uploadDirectory: currentDirectory,
+    sudo: false, direction: 'upload', paths: [], uploadDirectory: currentDirectory,
     downloadPath: currentDirectory, localDirectory: '', previousDirectory: currentDirectory,
     previousWorkingPath: currentDirectory,
   }
 }
 
-export function createUploadRequest(paths: readonly string[], destination: string): { paths: string[]; destination: string } {
-  return { paths: [...paths], destination: destination.trim() }
+export function createUploadRequest(paths: readonly string[], destination: string, sudo = false): { paths: string[]; destination: string; sudo: boolean } {
+  return { paths: [...paths], destination: destination.trim(), sudo }
 }

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ArrowLeft, ArrowRight, CircleHelp, Clock3, Code2, Folder, History, KeyRound, LayoutGrid, Plus, RefreshCw, Server, ShieldCheck, SquareTerminal, Unplug, X } from '@lucide/vue'
 import TerminalPane from './components/TerminalPane.vue'
+import { useSudoUpload } from './terminal/cwd'
 import ConnectionLibrary from './components/ConnectionLibrary.vue'
 import ProfileEditorDialog from './components/ProfileEditorDialog.vue'
 import AppDialog from './components/AppDialog.vue'
@@ -11,11 +13,12 @@ import TransferPanel from './components/TransferPanel.vue'
 import { remoteParent, type RemoteAction } from './remote-files'
 import { createUploadRequest } from './transfer-draft'
 import { useProfiles } from './features/profiles/useProfiles'
+import { RemoteFileAccess } from './features/remote-files/access'
 import { CommandHistoryCache } from './terminal/history-store'
 import { ClipboardSetText } from '../wailsjs/runtime/runtime'
 import { api, errorText, isDesktop, joinPath, listen, type Profile, type Connection, type Directory, type RemoteEntry, type Transfer, type Conflict, type ConflictChoice, type HostKey } from './api'
 
-interface Session { tabId: string; retryAttempt: number; connection: Connection; profile: Profile; status: 'connected' | 'closed' | 'reconnecting'; error: string; directory: Directory | null; pathInput: string; filesLoading: boolean; filesError: string; request: number; workingPath: string; treeEntries: RemoteEntry[] }
+interface Session { tabId: string; retryAttempt: number; connection: Connection; profile: Profile; status: 'connected' | 'closed' | 'reconnecting'; error: string; directory: Directory | null; pathInput: string; filesLoading: boolean; filesError: string; request: number; workingPath: string; terminalUser: string; treeEntries: RemoteEntry[] }
 const profileLibrary = useProfiles(api, fail, isDesktop)
 const { profiles, groups, pageLoading, refresh } = profileLibrary
 const sessions = ref<Session[]>([])
@@ -34,7 +37,7 @@ const privateKeyOnly = ref(false)
 const featureNotice = ref('')
 const connecting = ref<number | null>(null)
 const showInfo = ref(false)
-const info = ref({ version: '0.1.0', dataDir: '' })
+const info = ref({ version: '0.1.1', dataDir: '' })
 const filtered = computed(() => profiles.value.filter(profile => {
   const matchesSearch = `${profile.name} ${profile.host} ${profile.username} ${profile.remark}`.toLowerCase().includes(search.value.toLowerCase())
   return matchesSearch && (selectedGroup.value === '*' || profile.groupName === selectedGroup.value) && (!recentOnly.value || !!profile.lastConnectedAt) && (!privateKeyOnly.value || profile.authKind === 'private_key')
@@ -73,7 +76,7 @@ async function connectProfile(profile: Profile, secret?: string) {
   connecting.value = profile.id
   try {
     const connection = await api.Connect(profile.id, secret || '', 100, 30)
-    const session: Session = { tabId: connection.id, retryAttempt: 0, connection, profile: { ...profile }, status: 'connected', error: '', directory: null, pathInput: connection.home || '.', filesLoading: false, filesError: '', request: 0, workingPath: connection.home || '.', treeEntries: [] }
+    const session: Session = { tabId: connection.id, retryAttempt: 0, connection, profile: { ...profile }, status: 'connected', error: '', directory: null, pathInput: connection.home || '.', filesLoading: false, filesError: '', request: 0, workingPath: connection.home || '.', terminalUser: profile.username, treeEntries: [] }
     sessionSecrets.set(session.tabId, secret || ''); connectionTabs.set(connection.id, session.tabId)
     sessions.value.push(session); activeId.value = session.tabId; view.value = 'workspace'
     authPrompt.value = null; authSecret.value = ''
@@ -90,8 +93,36 @@ async function acceptHost() { if (!trustPrompt.value) return; const pending = tr
 function isNetworkClosure(error: string) {
   return /(?:EOF|connection (?:reset|closed|lost)|broken pipe|closed network|network is unreachable|timed? ?out|timeout|without exit status or exit signal|心跳超时|连接已断开)/i.test(error)
 }
+async function promptSudoPassword(profile: Profile, message: string, purpose: string) {
+  try {
+    const answer = await ElMessageBox.prompt(`${profile.name}（${profile.username}@${profile.host}）的${purpose}需要独立的 sudo 认证。请输入服务器要求的 sudo 密码，仅用于当前认证。\n${message}`, 'root 权限认证', {
+      inputType: 'password', inputPlaceholder: 'sudo 密码', confirmButtonText: '认证并继续', cancelButtonText: '取消',
+      inputValidator: value => !!value && !/[\r\n\0]/.test(value) || '请输入不含换行的 sudo 密码', closeOnClickModal: false,
+    })
+    return answer.value
+  } catch (action) {
+    if (action === 'cancel' || action === 'close') return undefined
+    throw action
+  }
+}
+const fileAccess = new RemoteFileAccess(api, async (id, message) => {
+  const session = sessions.value.find(s => s.connection.id === id && s.status === 'connected')
+  if (!session) return undefined
+  return promptSudoPassword(session.profile, message, '文件操作')
+})
+function remoteAccessKey(session: Session) { return `${session.connection.id}:${useSudoUpload(session.profile.username, session.terminalUser)}` }
+function remoteUserChanged(session: Session, username: string) {
+  if (session.terminalUser === username || session.status !== 'connected') return
+  session.terminalUser = username
+  session.request++; session.directory = null; session.treeEntries = []
+  // Register the new authorization before any cwd-triggered or manual listing.
+  const ready = fileAccess.setMode(session.connection.id, useSudoUpload(session.profile.username, username))
+  void loadDirectory(session, session.workingPath, ready)
+}
 function terminalClosed(session: Session, error: string) {
   if (!sessions.value.includes(session) || reconnectTokens.has(session.tabId)) return
+  fileAccess.forget(session.connection.id)
+  session.request++; session.directory = null; session.treeEntries = []
   session.status = 'closed'; session.error = error
   if (error && isNetworkClosure(error)) void reconnect(session, true)
   else if (error) notify(error, 'error')
@@ -103,6 +134,7 @@ function stopReconnect(tabId: string) {
 async function closeSession(session: Session) {
   stopReconnect(session.tabId)
   sessionSecrets.delete(session.tabId)
+  fileAccess.forget(session.connection.id)
   // Remove the tab before awaiting so pending connection results cannot revive it.
   sessions.value = sessions.value.filter(s => s.tabId !== session.tabId)
   const connectionIDs = [...connectionTabs].filter(([,tabId]) => tabId === session.tabId).map(([id]) => id)
@@ -120,6 +152,8 @@ async function reconnect(session: Session, automatic = false) {
   if (reconnectTokens.has(session.tabId)) return
   const token = { cancelled: false } as { cancelled: boolean; timer?: ReturnType<typeof setTimeout>; wake?: () => void }
   reconnectTokens.set(session.tabId, token)
+  fileAccess.forget(session.connection.id)
+  session.request++; session.directory = null; session.treeEntries = []
   session.status = 'reconnecting'; session.retryAttempt = 0
   try {
     do {
@@ -136,6 +170,7 @@ async function reconnect(session: Session, automatic = false) {
         if (token.cancelled || !sessions.value.some(s => s.tabId === session.tabId)) { await api.Disconnect(connection.id); return }
         connectionTabs.set(connection.id, session.tabId)
         session.profile = {...profile}; session.connection = connection; session.status = 'connected'; session.error = ''; session.retryAttempt = 0
+        session.terminalUser = session.profile.username
         session.directory = null; session.workingPath = connection.home || '.'; session.pathInput = session.workingPath
         void loadDirectory(session, session.workingPath)
         void refresh()
@@ -151,15 +186,22 @@ async function reconnect(session: Session, automatic = false) {
 function cancelReconnect(session: Session) { stopReconnect(session.tabId); session.status = 'closed'; session.error = '已取消自动重连' }
 function showSession(session: Session) { selectedRemote.value = null; activeId.value = session.tabId; view.value = 'workspace'; void nextTick(() => terminals.get(session.tabId)?.focus()) }
 const selectedRemote = ref<RemoteEntry | null>(null)
-async function loadDirectory(session: Session, path?: string) {
-  const request = ++session.request; session.filesLoading = true; session.filesError = ''
+function directoryReader(session: Session) {
+  const id = session.connection.id
+  return (path: string) => fileAccess.run(id, () => api.ListRemote(id, path))
+}
+async function loadDirectory(session: Session, path?: string, authorization?: Promise<void>) {
+  const request = ++session.request; const id = session.connection.id
+  session.filesLoading = true; session.filesError = ''
   try {
-    const directory = await api.ListRemote(session.connection.id, path || session.directory?.path || session.connection.home || '.')
-    if (request !== session.request) return
+    await authorization
+    const directory = await directoryReader(session)(path || session.directory?.path || session.workingPath || session.connection.home || '.')
+    if (request !== session.request || session.connection.id !== id || session.status !== 'connected') return
     directory.entries = (directory.entries || []).sort((a,b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name))
     session.directory = directory; session.pathInput = directory.path; if (activeId.value === session.tabId) selectedRemote.value = null
   } catch (error) { if (request === session.request) session.filesError = errorText(error) } finally { if (request === session.request) session.filesLoading = false }
 }
+
 const remoteDialog = ref<{ kind: 'file' | 'folder' | 'rename' | 'chmod' | 'delete'; entry?: RemoteEntry; session: Session; value: string; parentPath: string } | null>(null)
 const remoteTitle = computed(() => ({ file: '新建文件', folder: '新建文件夹', rename: '重命名', chmod: '修改权限', delete: '删除远程项目' }[remoteDialog.value?.kind || 'file']))
 const permissionRows = [{name:'所有者',bits:[256,128,64]}, {name:'用户组',bits:[32,16,8]}, {name:'其他用户',bits:[4,2,1]}]
@@ -176,10 +218,13 @@ async function submitRemote() {
   saving.value = true
   try {
     const id = dialog.session.connection.id; const path = joinPath(dialog.kind === 'rename' ? remoteParent(dialog.entry!.path) : dialog.parentPath, value)
-    if (dialog.kind === 'delete') await api.DeleteRemote(id, dialog.entry!.path)
-    else if (dialog.kind === 'rename') await api.RenameRemote(id, dialog.entry!.path, path)
-    else if (dialog.kind === 'chmod') await api.ChmodRemote(id, dialog.entry!.path, value)
-    else await api.CreateRemote(id, path, dialog.kind === 'folder')
+    await fileAccess.run(id, async () => {
+      if (dialog.session.connection.id !== id || dialog.session.status !== 'connected') throw new Error('连接已变化，请重新打开文件操作')
+      if (dialog.kind === 'delete') await api.DeleteRemote(id, dialog.entry!.path)
+      else if (dialog.kind === 'rename') await api.RenameRemote(id, dialog.entry!.path, path)
+      else if (dialog.kind === 'chmod') await api.ChmodRemote(id, dialog.entry!.path, value)
+      else await api.CreateRemote(id, path, dialog.kind === 'folder')
+    })
     remoteDialog.value = null; await loadDirectory(dialog.session, ['rename', 'delete'].includes(dialog.kind) ? remoteParent(dialog.entry!.path) : ['file', 'folder'].includes(dialog.kind) ? dialog.parentPath : undefined); notify('远程文件操作已完成')
   } catch (error) { fail(error) } finally { saving.value = false }
 }
@@ -219,19 +264,35 @@ function handleRemoteAction(action: RemoteAction) {
   remoteAction(action.kind, action.entry, action.parentPath)
 }
 async function copyCredentials(profile: Profile) { try { await api.CopyProfileCredentials(profile.id); notify('已复制 IP、端口、账号和' + (profile.authKind === 'private_key' ? '私钥口令' : '密码')) } catch (error) { fail(error) } }
-async function submitUpload(upload: { paths: string[]; destination: string }) {
+async function submitUpload(upload: { paths: string[]; destination: string; sudo: boolean }) {
   const session = activeSession.value
-  const request = createUploadRequest(upload.paths, upload.destination)
+  const request = createUploadRequest(upload.paths, upload.destination, !!session && useSudoUpload(session.profile.username, session.terminalUser, upload.sudo))
   if (!session || isTransferSubmitting('upload', session.tabId) || !request.paths.length || !request.destination) return
+  const connectionId = session.connection.id
+  const stillConnected = () => sessions.value.some(s => s.tabId === session.tabId && s.connection.id === connectionId && s.status === 'connected')
   const submissionKey = `${session.tabId}:upload`
   transferSubmissions.value.add(submissionKey)
+  let sudoPassword = ''
   try {
-    const id = await api.Upload(session.connection.id, request.paths, request.destination)
+    if (request.sudo) {
+      let authorization = await api.AuthorizeSudoUpload(connectionId, sudoPassword)
+      while (!authorization.allowed) {
+        const answer = await promptSudoPassword(session.profile, authorization.message, '上传')
+        if (answer === undefined) return
+        sudoPassword = answer
+        if (!stillConnected()) return
+        authorization = await api.AuthorizeSudoUpload(connectionId, sudoPassword)
+      }
+    }
+    if (!stillConnected()) return
+    const id = request.sudo
+      ? await api.UploadWithSudo(connectionId, request.paths, request.destination, sudoPassword)
+      : await api.Upload(connectionId, request.paths, request.destination)
     if (!sessions.value.some(s => s.tabId === session.tabId)) { cancelledJobs.add(id); await api.CancelTransfer(id); return }
     const transfer = transfers.value.find(t => t.id === id)
     if (transfer) transfer.destination ||= request.destination
-    else transfers.value.unshift({ id, sessionId: session.tabId, direction: 'upload', path: request.destination, destination: request.destination, status: 'queued', transferred: 0, total: 0 })
-  } catch (error) { fail(error) } finally { transferSubmissions.value.delete(submissionKey) }
+    else transfers.value.unshift({ id, sessionId: session.tabId, direction: 'upload', sudo: request.sudo, path: request.destination, destination: request.destination, status: 'queued', transferred: 0, total: 0 })
+  } catch (error) { fail(error) } finally { sudoPassword = ''; transferSubmissions.value.delete(submissionKey) }
 }
 async function submitDownload(download: { path: string; destination: string }) {
   const session = activeSession.value
@@ -338,7 +399,7 @@ onMounted(() => {
     conflicts.value.push({ ...raw, sessionId: tabId })
   }))
 })
-onBeforeUnmount(() => { profileLibrary.dispose(); for (const id of reconnectTokens.keys()) stopReconnect(id); sessionSecrets.clear(); subscriptions.forEach(fn => fn()); ElMessage.closeAll() })
+onBeforeUnmount(() => { for (const session of sessions.value) fileAccess.forget(session.connection.id); profileLibrary.dispose(); for (const id of reconnectTokens.keys()) stopReconnect(id); sessionSecrets.clear(); subscriptions.forEach(fn => fn()); ElMessage.closeAll() })
 </script>
 
 <template>
@@ -375,14 +436,14 @@ onBeforeUnmount(() => { profileLibrary.dispose(); for (const id of reconnectToke
       <div class="workspace-main">
         <header class="workspace-topbar"><el-button text @click="view='library'"><ArrowLeft :size="15" />主机库</el-button><span class="toolbar-divider"/><strong>{{activeSession?.profile.name || '终端'}}</strong><code v-if="activeSession">{{activeSession.profile.username}}@{{activeSession.profile.host}}:{{activeSession.profile.port}}</code><span class="flex-spacer"/><span class="workspace-status" :class="{offline:activeSession?.status!=='connected'}">● {{activeSession?.status==='connected' ? '终端已连接' : activeSession?.status==='reconnecting' ? '正在重连…' : '会话已结束'}}</span><el-button text :disabled="!activeSession" @click="activeSession && editProfile(activeSession.profile)">编辑连接</el-button></header>
         <div class="workspace-columns">
-          <RemoteFilePanel v-if="activeSession" :session-id="activeSession.connection.id" :home="activeSession.connection.home" :directory="activeSession.directory" :loading="activeSession.filesLoading" :error="activeSession.filesError" :connected="activeSession.status==='connected'" :working-path="activeSession.workingPath" @navigate="loadDirectory(activeSession,$event)" @refresh="loadDirectory(activeSession,$event)" @select="selectedRemote=$event; transferPanel?.selectDownload($event.path,false)" @action="handleRemoteAction" @upload="transferPanel?.prepareUpload($event)" @download="transferPanel?.selectDownload($event)" @terminal="terminalDirectory" @copy="copy" @entries="activeSession.treeEntries=$event" />
+          <RemoteFilePanel v-if="activeSession" :access-key="remoteAccessKey(activeSession)" :operation-user="activeSession.profile.username==='root' || activeSession.terminalUser==='root' ? 'root' : activeSession.profile.username" :list-directory="directoryReader(activeSession)" :session-id="activeSession.connection.id" :home="activeSession.connection.home" :directory="activeSession.directory" :loading="activeSession.filesLoading" :error="activeSession.filesError" :connected="activeSession.status==='connected'" :working-path="activeSession.workingPath" @navigate="loadDirectory(activeSession,$event)" @refresh="loadDirectory(activeSession,$event)" @select="selectedRemote=$event; transferPanel?.selectDownload($event.path,false)" @action="handleRemoteAction" @upload="transferPanel?.prepareUpload($event)" @download="transferPanel?.selectDownload($event)" @terminal="terminalDirectory" @copy="copy" @entries="activeSession.treeEntries=$event" />
           <main class="terminal-column">
             <div class="terminal-tabs-row"><div class="terminal-tabs"><div v-for="session in sessions" :key="session.tabId" class="terminal-tab" :class="{active:activeId===session.tabId}"><button @click="showSession(session)"><span class="tab-indicator" :class="{offline:session.status!=='connected'}"/>{{session.connection.name}}<small v-if="sessionConflictCount(session.tabId)" class="transfer-pending-count" title="有文件冲突待处理">{{sessionConflictCount(session.tabId)}}</small></button><button class="close-terminal" aria-label="关闭终端" @click="closeSession(session)"><X :size="13" /></button></div></div><el-button text aria-label="新建终端" title="为当前主机新建终端" :disabled="connecting!==null" @click="newTerminal"><Plus :size="17" /></el-button><el-button text :disabled="!activeSession" @click="clearTerminal">清屏</el-button><el-button v-if="activeSession?.status==='closed'" text :disabled="connecting!==null" @click="reconnect(activeSession)">重新连接</el-button><el-button text aria-label="命令历史" title="命令历史" :disabled="!activeSession" @click="openHistory()"><History :size="16" /></el-button></div>
-            <div class="terminal-stack"><div v-for="session in sessions" v-show="session.tabId===activeId" :key="session.tabId" class="terminal-instance"><TerminalPane :ref="instance=>registerTerminal(session.tabId,instance)" :session-id="session.connection.id" :visible="view==='workspace' && session.tabId===activeId" @cwd="terminalCwd(session,$event)" @command="recordCommand(session,$event)" @history="openHistory(session)" @closed="terminalClosed(session,$event)" @error="notify($event,'error')" /><div v-if="session.status!=='connected'" class="terminal-disconnected"><Unplug :size="15"/><span>{{session.error || '会话已结束'}}</span><el-button v-if="session.status==='reconnecting'" text @click="cancelReconnect(session)">取消重连</el-button><el-button v-else text @click="reconnect(session)">重新连接</el-button></div></div><div v-if="!sessions.length" class="terminal-empty">当前没有打开的终端<el-button @click="view='library'">主机库</el-button></div></div>
+            <div class="terminal-stack"><div v-for="session in sessions" v-show="session.tabId===activeId" :key="session.tabId" class="terminal-instance"><TerminalPane :ref="instance=>registerTerminal(session.tabId,instance)" :session-id="session.connection.id" :visible="view==='workspace' && session.tabId===activeId" @cwd="terminalCwd(session,$event)" @user="remoteUserChanged(session,$event)" @command="recordCommand(session,$event)" @history="openHistory(session)" @closed="terminalClosed(session,$event)" @error="notify($event,'error')" /><div v-if="session.status!=='connected'" class="terminal-disconnected"><Unplug :size="15"/><span>{{session.error || '会话已结束'}}</span><el-button v-if="session.status==='reconnecting'" text @click="cancelReconnect(session)">取消重连</el-button><el-button v-else text @click="reconnect(session)">重新连接</el-button></div></div><div v-if="!sessions.length" class="terminal-empty">当前没有打开的终端<el-button @click="view='library'">主机库</el-button></div></div>
           </main>
         </div>
       </div>
-      <TransferPanel ref="transferPanel" :cancelling-transfers="cancellingTransfers" :upload-busy="isTransferSubmitting('upload')" :download-busy="isTransferSubmitting('download')" :conflicts="conflicts" :resolving-conflicts="resolvingConflicts" @resolve="resolveConflict" :session-id="activeSession?.tabId || ''" :connected="activeSession?.status==='connected'" :current-path="activeSession?.directory?.path || activeSession?.connection.home || '/'" :home="activeSession?.connection.home || '/'" :working-path="activeSession?.workingPath || '/'" :entries="activeSession?.treeEntries || []" :transfers="transfers" @upload="submitUpload" @download="submitDownload" @cancel="cancelTransfer" @remove="transfers=transfers.filter(t=>t.id!==$event || !isFinished(t.status))" @clear="clearTransfers" @error="notify($event,'error')" />
+      <TransferPanel ref="transferPanel" :username="activeSession?.profile.username || ''" :terminal-user="activeSession?.terminalUser || ''" :cancelling-transfers="cancellingTransfers" :upload-busy="isTransferSubmitting('upload')" :download-busy="isTransferSubmitting('download')" :conflicts="conflicts" :resolving-conflicts="resolvingConflicts" @resolve="resolveConflict" :session-id="activeSession?.tabId || ''" :connected="activeSession?.status==='connected'" :current-path="activeSession?.directory?.path || activeSession?.connection.home || '/'" :home="activeSession?.connection.home || '/'" :working-path="activeSession?.workingPath || '/'" :entries="activeSession?.treeEntries || []" :transfers="transfers" @upload="submitUpload" @download="submitDownload" @cancel="cancelTransfer" @remove="transfers=transfers.filter(t=>t.id!==$event || !isFinished(t.status))" @clear="clearTransfers" @error="notify($event,'error')" />
     </section>
 
     <ProfileEditorDialog
@@ -450,6 +511,7 @@ onBeforeUnmount(() => { profileLibrary.dispose(); for (const id of reconnectToke
 
     <AppDialog :model-value="remoteDialog !== null" :title="remoteDialog?.kind === 'delete' ? (remoteDialog.entry?.isDir ? '删除远程文件夹？' : '删除远程文件？') : remoteTitle" :class="{'delete-confirm-dialog':remoteDialog?.kind==='delete','permission-dialog':remoteDialog?.kind==='chmod'}" :width="remoteDialog?.kind==='chmod' ? 540 : remoteDialog?.kind==='delete' ? 460 : 480" :busy="saving" @closed="focusTerminal" @update:model-value="value => { if (!value) remoteDialog = null }">
       <el-form v-if="remoteDialog" label-position="top" @submit.prevent="submitRemote">
+        <p class="dialog-hint">操作身份：{{ remoteDialog.session.profile.username==='root' || remoteDialog.session.terminalUser==='root' ? 'root' : remoteDialog.session.profile.username }} · 跟随当前终端</p>
         <template v-if="remoteDialog.kind === 'delete'">
           <p class="delete-description">确定从远程服务器删除以下{{remoteDialog.entry?.isDir ? '文件夹' : '文件'}}？</p>
           <div class="delete-target">

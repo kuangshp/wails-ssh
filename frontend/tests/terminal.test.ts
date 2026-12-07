@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TerminalTransport } from '../src/terminal/transport.ts'
-import { oscWorkingDirectory, promptWorkingDirectory } from '../src/terminal/cwd.ts'
+import { oscWorkingDirectory, promptWorkingDirectory, promptUsername, useSudoUpload } from '../src/terminal/cwd.ts'
 
 function deferred() {
   let resolve!: () => void
@@ -142,4 +142,24 @@ test('OSC7 decodes valid file paths without accepting control or non-file URLs',
   assert.equal(oscWorkingDirectory('https://example.com/home'), undefined)
   assert.equal(oscWorkingDirectory('file:///home%0Adelete'), undefined)
   assert.equal(oscWorkingDirectory('file:///broken%ZZ'), undefined)
+})
+
+
+test('upload identity follows sudo -i, exit, and root login without trusting command text', () => {
+  assert.equal(useSudoUpload('root', 'root'), false) // root SSH needs no sudo
+  let user = promptUsername('ubuntu@host:/srv$ ')
+  assert.equal(useSudoUpload('ubuntu', user!), false)
+  assert.equal(promptUsername('ubuntu@host:/srv$ sudo -i'), undefined)
+  user = promptUsername('root@host:/srv# ')
+  assert.equal(user, 'root')
+  assert.equal(useSudoUpload('ubuntu', user!), true)
+  user = promptUsername('ubuntu@host:/srv$ ')
+  assert.equal(useSudoUpload('ubuntu', user!), false)
+  assert.equal(promptUsername('[root@host /srv/site]# '), 'root')
+  assert.equal(promptUsername('[user@host ~]$ '), 'user')
+  for (const output of ['root', 'Last login: root', 'root@host:/srv# ls', '[sudo] password for user:', 'Password:', 'root@host:~# whoami']) {
+    assert.equal(promptUsername(output), undefined)
+  }
+  assert.equal(useSudoUpload('ubuntu', 'ubuntu', true), true)
+  assert.equal(useSudoUpload('root', 'root', true), false)
 })

@@ -35,6 +35,19 @@ func (m *Manager) TransferScope(id string) (string, error) {
 // Each worker gets its own transport, so a PTY disconnect does not destroy its
 // SFTP checkpoint. Credentials remain in memory for the lifetime of that job.
 func (m *Manager) TransferDialer(id string) (func(context.Context) (*sftp.Client, func(), error), error) {
+	return m.transferDialer(id, false, "")
+}
+
+// SudoTransferDialer explicitly starts a root SFTP server without a PTY;
+// credentials come from upload authorization, never from terminal input.
+func (m *Manager) SudoTransferDialer(id, password string) (func(context.Context) (*sftp.Client, func(), error), error) {
+	if len(password) > 4096 || strings.ContainsAny(password, "\x00\r\n") {
+		return nil, fmt.Errorf("sudo 密码不能包含换行或空字符，且不能超过 4096 字节")
+	}
+	return m.transferDialer(id, true, password)
+}
+
+func (m *Manager) transferDialer(id string, sudo bool, password string) (func(context.Context) (*sftp.Client, func(), error), error) {
 	s, err := m.get(id)
 	if err != nil {
 		return nil, err
@@ -89,9 +102,17 @@ func (m *Manager) TransferDialer(id string) (func(context.Context) (*sftp.Client
 			return nil, nil, fmt.Errorf("SFTP SSH 连接失败: %w", err)
 		}
 		client := ssh.NewClient(conn, channels, requests)
-		files, err := sftp.NewClient(client)
+		var files *sftp.Client
+		if sudo {
+			files, err = sudoSFTP(client, password)
+		} else {
+			files, err = sftp.NewClient(client)
+		}
 		if err != nil {
 			cleanup()
+			if jobCtx.Err() != nil {
+				return nil, nil, jobCtx.Err()
+			}
 			return nil, nil, err
 		}
 		if err = raw.SetDeadline(time.Time{}); err != nil {

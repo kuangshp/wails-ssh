@@ -18,7 +18,7 @@ import (
 	"wails-ssh/internal/transfer"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 type App struct {
 	ctx          context.Context

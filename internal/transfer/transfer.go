@@ -15,6 +15,18 @@ import (
 )
 
 func (s *Service) Upload(sessionID string, sources []string, remoteDir string) (string, error) {
+	return s.upload(sessionID, sources, remoteDir, nil, false)
+}
+
+// UploadWithSudo keeps the explicitly authorized dialer on this job only.
+func (s *Service) UploadWithSudo(sessionID string, sources []string, remoteDir string, dial ClientDialer) (string, error) {
+	if dial == nil {
+		return "", errors.New("sudo upload requires an authorized SFTP dialer")
+	}
+	return s.upload(sessionID, sources, remoteDir, dial, true)
+}
+
+func (s *Service) upload(sessionID string, sources []string, remoteDir string, dial ClientDialer, sudo bool) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("select at least one file or directory")
 	}
@@ -30,7 +42,7 @@ func (s *Service) Upload(sessionID string, sources []string, remoteDir string) (
 			return "", fmt.Errorf("invalid source path: %q", source)
 		}
 	}
-	return s.start(sessionID, "upload", remoteDir, func(j *job) error {
+	return s.startWithDialer(Progress{SessionID: sessionID, Direction: "upload", Path: remoteDir, Sudo: sudo}, dial, func(j *job) error {
 		return s.parallelUpload(j, sources, remoteDir)
 	})
 }

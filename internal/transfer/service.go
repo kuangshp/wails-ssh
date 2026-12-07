@@ -20,6 +20,7 @@ import (
 )
 
 type Progress struct {
+	Sudo         bool   `json:"sudo,omitempty"`
 	ID           string `json:"id"`
 	SessionID    string `json:"sessionId"`
 	Direction    string `json:"direction"`

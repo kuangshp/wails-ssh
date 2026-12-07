@@ -4,24 +4,27 @@ import LocalSourcePicker from './LocalSourcePicker.vue'
 import { ArrowDownToLine, ArrowUpFromLine, Check, File, Folder, ShieldCheck, Square, X } from '@lucide/vue'
 import { api, baseName, errorText, formatBytes, type RemoteEntry, type Transfer, type Conflict, type ConflictChoice, type LocalEntry } from '../api'
 import { syncDownloadPath, transferFinished, transferRetryLabel, transferStatus } from '../remote-files'
+import { useSudoUpload } from '../terminal/cwd'
 import { createUploadRequest, transferDraftForContext, type TransferDraft } from '../transfer-draft'
 
 interface TransferProgress extends Transfer { attempt?: number; delaySeconds?: number }
 
 const props = defineProps<{
-  sessionId: string; connected: boolean; currentPath: string; home: string;
+  sessionId: string; username: string; terminalUser: string; connected: boolean; currentPath: string; home: string;
   workingPath: string; entries: RemoteEntry[]; transfers: TransferProgress[]; uploadBusy?: boolean; downloadBusy?: boolean;
   conflicts: Conflict[]; resolvingConflicts: Set<string>;
   cancellingTransfers: Set<string>;
 }>()
 const emit = defineEmits<{
-  upload: [request: { paths: string[]; destination: string }];
+  upload: [request: { paths: string[]; destination: string; sudo: boolean }];
   download: [request: { path: string; destination: string }];
   resolve: [request: { id: string; choice: ConflictChoice }];
   cancel: [id: string]; remove: [id: string]; clear: []; error: [message: string];
 }>()
+const automaticRoot = computed(() => props.terminalUser === 'root' || props.username === 'root')
 const drafts = new Map<string, TransferDraft>()
-const state = ref<TransferDraft>({ direction: 'upload', paths: [], uploadDirectory: '', downloadPath: '', localDirectory: '', previousDirectory: '', previousWorkingPath: '' })
+const state = ref<TransferDraft>({ sudo: false, direction: 'upload', paths: [], uploadDirectory: '', downloadPath: '', localDirectory: '', previousDirectory: '', previousWorkingPath: '' })
+const sudoUpload = computed(() => useSudoUpload(props.username, props.terminalUser, state.value.sudo))
 const picking = ref(false)
 const sourcePickerOpen = ref(false)
 const sourceKinds = ref(new Map<string, boolean>())
@@ -106,7 +109,7 @@ function setDirection(direction: 'upload' | 'download') {
 }
 function startUpload() {
   if (!props.connected || props.uploadBusy || !state.value.paths.length || !state.value.uploadDirectory.trim()) return
-  emit('upload', createUploadRequest(state.value.paths, state.value.uploadDirectory))
+  emit('upload', createUploadRequest(state.value.paths, state.value.uploadDirectory, sudoUpload.value))
 }
 function startDownload() {
   if (!props.connected || props.downloadBusy || !state.value.downloadPath.trim() || !state.value.localDirectory.trim()) return
@@ -139,6 +142,11 @@ function stopping(item: Transfer) { return !transferFinished(item.status) && pro
       <div class="transfer-field-heading"><label class="transfer-field-label" for="remote-upload-directory">远程目标目录</label><el-button text size="small" :disabled="!connected || uploadBusy || !terminalDirectory.trim()" @click="state.uploadDirectory = terminalDirectory">使用当前目录</el-button></div>
       <div class="transfer-path-input"><el-input id="remote-upload-directory" v-model="state.uploadDirectory" spellcheck="false" :disabled="uploadBusy" /><el-dropdown trigger="click" popper-class="legacy-remote-menu legacy-path-picker" @command="state.uploadDirectory = $event"><el-button :disabled="!connected || uploadBusy">选择</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-for="entry in remoteChoices.filter(item => item.isDir)" :key="entry.path" :command="entry.path" :title="entry.path"><Folder :size="14" /><span>{{ entry.path }}</span></el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
       <p class="transfer-directory-hint">目录变化只影响新任务，进行中的上传地址不变。</p>
+      <div class="transfer-upload-identity">
+        <div v-if="automaticRoot" class="transfer-task-identity"><ShieldCheck :size="12" /><strong>上传身份：root{{ username === 'root' ? '（登录账号）' : '（跟随终端）' }}</strong></div>
+        <el-checkbox v-else v-model="state.sudo" :disabled="!connected || uploadBusy" aria-describedby="upload-identity-hint">sudo 提权上传（root）</el-checkbox>
+        <p id="upload-identity-hint" class="transfer-directory-hint">{{ username === 'root' ? '直接以 root 上传。' : sudoUpload ? '自动申请 root 权限；需要时会提示输入 sudo 密码。新建文件归 root 所有。' : `以 ${username || '登录账号'} 上传；终端切换到 root 后会自动提权。` }}</p>
+      </div>
       <el-button class="transfer-start-button" type="primary" :loading="uploadBusy" :disabled="!connected || uploadBusy || !state.paths.length || !state.uploadDirectory.trim()" @click="startUpload"><ArrowUpFromLine v-if="!uploadBusy" :size="14" />开始上传</el-button>
     </div>
     <div v-else class="legacy-transfer-card" role="region" aria-label="下载到电脑">
@@ -164,6 +172,7 @@ function stopping(item: Transfer) { return !transferFinished(item.status) && pro
       <div v-for="item in sessionTransfers" :key="item.id" class="legacy-transfer-task">
         <div class="transfer-task-name"><ArrowUpFromLine v-if="item.direction === 'upload'" :size="13" /><ArrowDownToLine v-else :size="13" /><strong :title="item.path">{{ baseName(item.path) }}</strong><el-button v-if="transferFinished(item.status)" text aria-label="移除传输任务" title="移除记录" @click="emit('remove', item.id)"><X :size="12" /></el-button></div>
         <div v-if="item.direction === 'upload' && item.destination" class="transfer-task-destination"><span>上传目录</span><span :title="item.destination">{{ item.destination }}</span></div>
+        <div v-if="item.sudo" class="transfer-task-identity"><ShieldCheck :size="12" />sudo · root</div>
         <div class="transfer-task-path" :title="item.path">{{ item.path }}</div>
         <el-progress :percentage="percentage(item)" :status="item.status === 'completed' ? 'success' : item.status === 'failed' ? 'exception' : undefined" :show-text="false" :stroke-width="4" :indeterminate="!item.total && !transferFinished(item.status)" />
         <div class="transfer-task-meta"><span :class="{ failed: item.status === 'failed', retrying: item.status === 'retrying', finished: item.status === 'completed' }"><Check v-if="item.status === 'completed'" :size="10" />{{ transferStatus(stopping(item) ? 'cancelling' : item.status) }}</span><span>{{ formatBytes(item.transferred) }}<template v-if="item.total"> / {{ formatBytes(item.total) }}</template></span></div>
@@ -179,6 +188,12 @@ function stopping(item: Transfer) { return !transferFinished(item.status) && pro
 </template>
 
 <style scoped>
+.transfer-upload-identity { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--ui-border); }
+.transfer-upload-identity .el-checkbox { height: 24px; max-width: 100%; }
+.transfer-upload-identity :deep(.el-checkbox__label) { font-size: 11px; }
+.transfer-upload-identity .transfer-directory-hint { margin-top: 3px; overflow-wrap: anywhere; }
+.transfer-task-identity { display: flex; align-items: center; gap: 5px; margin: 6px 0; color: var(--ui-accent); font-size: 11px; }
+
 .transfer-file-count{font-size:11px;line-height:1.6;margin:5px 0 0;color:var(--ui-muted)}
 .transfer-task-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--ui-border); }
 .transfer-task-actions small, .transfer-stop-notice { color: var(--ui-muted); font-size: 10px; line-height: 1.5; }

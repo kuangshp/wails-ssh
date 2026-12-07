@@ -49,6 +49,10 @@ type managedSession struct {
 	client                    *ssh.Client
 	sftp                      *sftp.Client
 	sftpErr                   error
+	fileSudo                  bool
+	fileEpoch                 uint64
+	fileClient                *sftp.Client
+	fileClose                 func()
 	pty                       *ssh.Session
 	stdin                     io.WriteCloser
 	cols, rows                int
@@ -294,6 +298,17 @@ func (m *Manager) SFTP(id string) (*sftp.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("连接已关闭")
+	}
+	if s.fileSudo {
+		if s.fileClient == nil {
+			return nil, errors.New("root 文件连接尚未授权或已断开，请重新认证")
+		}
+		return s.fileClient, nil
+	}
 	if s.sftp == nil {
 		return nil, fmt.Errorf("服务器未提供 SFTP: %w", s.sftpErr)
 	}
@@ -345,10 +360,16 @@ func (m *Manager) finish(id string, s *managedSession, err error) {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.fileEpoch++
+		closeFiles := s.fileClose
+		s.fileClose, s.fileClient = nil, nil
 		if err != nil {
 			s.closeError = err.Error()
 		}
 		s.mu.Unlock()
+		if closeFiles != nil {
+			closeFiles()
+		}
 		m.mu.Lock()
 		delete(m.sessions, id)
 		m.mu.Unlock()

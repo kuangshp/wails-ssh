@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Archive, ArchiveRestore, ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, Copy, Crosshair, File, FilePlus2, Folder, FolderPlus, Home, LockKeyhole, Pencil, RefreshCw, SquareTerminal, Trash2 } from '@lucide/vue'
 import { api, errorText, formatBytes, type Directory, type RemoteEntry } from '../api'
 import { buildRemoteTree, canExtractArchive, remoteAncestors, remoteParent, type RemoteAction, type RemoteTreeNode } from '../remote-files'
 
 const props = defineProps<{
-  sessionId: string; home: string; directory: Directory | null; loading: boolean;
+  accessKey?: string; operationUser?: string; sessionId: string; home: string; directory: Directory | null; loading: boolean;
   error: string; connected: boolean; workingPath: string;
   listDirectory?: (path: string) => Promise<Directory>;
 }>()
@@ -16,6 +16,7 @@ const emit = defineEmits<{
 }>()
 interface TreeState { listings: Map<string, RemoteEntry[]>; collapsed: Set<string>; selected: string }
 const states = new Map<string, TreeState>()
+const accessKeys = new Map<string, string | undefined>()
 const treeState = ref<TreeState>({ listings: new Map(), collapsed: new Set(), selected: '' })
 const pathInput = ref('')
 const ancestorsLoading = ref(false)
@@ -25,8 +26,10 @@ let generation = 0
 const currentPath = computed(() => props.directory?.path || props.home || '.')
 const rows = computed(() => buildRemoteTree(currentPath.value, treeState.value.listings, treeState.value.collapsed))
 
-watch(() => props.sessionId, id => {
+watch(() => [props.sessionId, props.accessKey] as const, ([id, accessKey]) => {
   generation++
+  if (accessKeys.get(id) !== accessKey) states.delete(id)
+  accessKeys.set(id, accessKey)
   if (!states.has(id)) states.set(id, { listings: new Map(), collapsed: new Set(), selected: '' })
   treeState.value = states.get(id)!
   pathInput.value = currentPath.value
@@ -56,6 +59,8 @@ watch(() => [props.sessionId, props.directory] as const, async ([sessionId, dire
   ancestorsLoading.value = false
   publishEntries()
 }, { immediate: true })
+
+onBeforeUnmount(() => { generation++ })
 
 function publishEntries() {
   const entries = new Map<string, RemoteEntry>()
@@ -93,6 +98,7 @@ function menu(command: string, entry: RemoteEntry) {
 <template>
   <aside class="remote-file-panel legacy-dark-panel" aria-label="远程文件">
     <div class="remote-file-heading"><span class="remote-heading-title"><Folder :size="16" /><strong>远程文件</strong></span><el-button text size="small" :disabled="!connected || loading" @click="refresh(currentPath)">刷新</el-button></div>
+    <p v-if="operationUser" class="remote-operation-user">文件操作身份：<strong>{{ operationUser }}</strong></p>
     <form class="remote-path-form" @submit.prevent="navigate(pathInput)"><el-input v-model="pathInput" aria-label="远程路径" spellcheck="false" :disabled="!connected" /></form>
     <div class="remote-file-toolbar">
       <el-button text aria-label="主目录" title="主目录" :disabled="!connected" @click="navigate(home)"><Home :size="16" /></el-button>
@@ -135,6 +141,8 @@ function menu(command: string, entry: RemoteEntry) {
 </template>
 
 <style scoped>
+.remote-operation-user { margin: 0 0 10px; font-size: 11px; color: var(--ui-muted); }
+.remote-operation-user strong { color: var(--ui-text); font-weight: 500; }
 .remote-file-panel {
   width: 280px;
   flex: 0 0 280px;

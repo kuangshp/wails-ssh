@@ -5,11 +5,11 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { api, errorText, listen } from '../api'
 import { TerminalTransport } from '../terminal/transport'
-import { oscWorkingDirectory, promptWorkingDirectory } from '../terminal/cwd'
+import { oscWorkingDirectory, promptWorkingDirectory, promptUsername } from '../terminal/cwd'
 import { afterTerminalDrain, historyKeyAction, safeHistoryCommand, ShellHistoryTracker } from '../terminal/history'
 
 const props = defineProps<{ sessionId: string; visible: boolean }>()
-const emit = defineEmits<{ closed: [error: string]; error: [message: string]; cwd: [path: string]; command: [command: string]; history: [] }>()
+const emit = defineEmits<{ closed: [error: string]; error: [message: string]; cwd: [path: string]; user: [username: string]; command: [command: string]; history: [] }>()
 const host = ref<HTMLDivElement>()
 const commandTracker = new ShellHistoryTracker()
 const term = new Terminal({
@@ -29,6 +29,7 @@ let activeSessionId = ''
 let connectionVersion = 0
 let resizeFrame = 0
 let lastDirectory = ''
+let lastUsername = ''
 let acceptingDirectory = true
 const cleanups: (() => void)[] = []
 
@@ -53,6 +54,8 @@ function readPrompt(final = false) {
   for (let row = cursorRow; row > 0 && buffer.getLine(row)?.isWrapped; row--) {
     line = (buffer.getLine(row - 1)?.translateToString(false) || '') + line
   }
+  const username = promptUsername(line)
+  if (username && username !== lastUsername) { lastUsername = username; emit('user', username) }
   reportDirectory(promptWorkingDirectory(line))
 }
 
@@ -107,6 +110,7 @@ async function connect(sessionId: string) {
   ended = false
   drainingClose = false
   lastDirectory = ''
+  lastUsername = ''
   if (version > 1) {
     acceptingDirectory = false
     // End an interrupted application's alternate screen/mouse modes, preserving
