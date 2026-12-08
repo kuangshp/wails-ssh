@@ -37,7 +37,7 @@ const privateKeyOnly = ref(false)
 const featureNotice = ref('')
 const connecting = ref<number | null>(null)
 const showInfo = ref(false)
-const info = ref({ version: '0.1.1', dataDir: '' })
+const info = ref({ version: '0.1.2', dataDir: '' })
 const filtered = computed(() => profiles.value.filter(profile => {
   const matchesSearch = `${profile.name} ${profile.host} ${profile.username} ${profile.remark}`.toLowerCase().includes(search.value.toLowerCase())
   return matchesSearch && (selectedGroup.value === '*' || profile.groupName === selectedGroup.value) && (!recentOnly.value || !!profile.lastConnectedAt) && (!privateKeyOnly.value || profile.authKind === 'private_key')
