@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,49 @@ import (
 
 	"github.com/pkg/sftp"
 )
+
+func TestCancelExpandedUploadClosesAllEightWorkers(t *testing.T) {
+	s, _, fixture := recoverableService(t)
+	dial, err := s.prepare("expanded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := newJob(ctx, cancel, Progress{ID: "expanded", SessionID: "expanded", Direction: "upload"}, dial)
+	var started atomic.Int32
+	ready := make(chan struct{})
+	files := make([]transferFile, 128)
+	for i := range files {
+		name := fmt.Sprintf("/bulk/file-%d", i)
+		files[i] = transferFile{path: name, target: name, size: 1, run: func(child *job, _ *sftp.Client) error {
+			if started.Add(1) == 8 {
+				close(ready)
+			}
+			<-child.ctx.Done()
+			return child.ctx.Err()
+		}}
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.parallelFiles(j, files) }()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expanded upload did not start eight workers")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expanded upload ignored cancellation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expanded upload workers remained stuck after cancellation")
+	}
+	if started.Load() != 8 || fixture.dials.Load() != 8 || fixture.active.Load() != 0 {
+		t.Fatalf("queued files started or connections leaked: started=%d dials=%d active=%d", started.Load(), fixture.dials.Load(), fixture.active.Load())
+	}
+}
 
 // Use real local SFTP transports with a second job held at a conflict. Stopping
 // a bulk job must close all four of its workers and discard its queued files,

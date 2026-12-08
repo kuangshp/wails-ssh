@@ -122,3 +122,44 @@ test('sudo is explicit, isolated per session, and captured on submission', () =>
   assert.equal(first.sudo, false)
   assert.equal(second.sudo, false)
 })
+
+test('submitted targets stay pinned through terminal cd and completion refreshes until a new action releases them', () => {
+  const draft = transferDraftForContext(undefined, '/srv/site', '/srv/site', '')
+  draft.paths.push('/local/dist')
+  const submitted = createUploadRequest(draft.paths, draft.uploadDirectory)
+  transferDraftForContext(draft, '/srv/site', '/srv/other', '', submitted.destination)
+  assert.equal(draft.uploadDirectory, '/srv/site')
+  assert.equal(draft.previousWorkingPath, '/srv/other')
+  // Completion may refresh the file listing, but retains the submitted target.
+  transferDraftForContext(draft, '/srv/other', '/srv/other', '', submitted.destination)
+  assert.equal(draft.uploadDirectory, '/srv/site')
+  // A subsequent terminal command resumes following even without another cd.
+  transferDraftForContext(draft, '/srv/other', '/srv/other', '', '')
+  assert.equal(draft.uploadDirectory, '/srv/other')
+  assert.equal(submitted.destination, '/srv/site')
+  transferDraftForContext(draft, '/srv/other', '/srv/latest', '')
+  assert.equal(draft.uploadDirectory, '/srv/latest')
+})
+
+test('a pinned target survives switching away while upload and terminal navigation finish in the background', () => {
+  const first = transferDraftForContext(undefined, '/srv/first', '/srv/first', '')
+  transferDraftForContext(first, '/srv/first', '/srv/next', '', '/srv/first')
+  const second = transferDraftForContext(undefined, '/srv/second', '/srv/second', '')
+  transferDraftForContext(second, '/srv/second', '/srv/second-next', '')
+  // The hidden first tab has navigated again and finished uploading meanwhile.
+  transferDraftForContext(first, '/srv/hidden-latest', '/srv/hidden-latest', '', '/srv/first')
+  assert.equal(first.uploadDirectory, '/srv/first')
+  assert.equal(second.uploadDirectory, '/srv/second-next')
+  transferDraftForContext(first, '/srv/hidden-latest', '/srv/hidden-latest', '', '')
+  assert.equal(first.uploadDirectory, '/srv/hidden-latest')
+})
+
+test('an explicit destination edit after upload remains selected until the terminal next changes directory', () => {
+  const draft = transferDraftForContext(undefined, '/srv/site', '/srv/other', '', '/srv/site')
+  draft.previousUploadTarget = ''
+  draft.uploadDirectory = '/srv/manual'
+  transferDraftForContext(draft, '/srv/other', '/srv/other', '', '')
+  assert.equal(draft.uploadDirectory, '/srv/manual')
+  transferDraftForContext(draft, '/srv/other', '/srv/new', '')
+  assert.equal(draft.uploadDirectory, '/srv/new')
+})

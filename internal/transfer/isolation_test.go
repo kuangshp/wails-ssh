@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,10 +44,92 @@ func TestManySmallFilesReuseWorkerConnections(t *testing.T) {
 	if p.Status != "completed" {
 		t.Fatalf("status=%s error=%s", p.Status, p.Error)
 	}
-	if fixture.dials.Load() > 5 || fixture.peak.Load() > 4 || p.FilesDone != 200 || p.FilesTotal != 200 || p.Transferred != 200*1024 {
+	if fixture.dials.Load() > 9 || fixture.peak.Load() > 8 || fixture.active.Load() != 0 || p.FilesDone != 200 || p.FilesTotal != 200 || p.Transferred != 200*1024 {
 		t.Fatalf("connections or totals regressed: dials=%d peak=%d progress=%+v", fixture.dials.Load(), fixture.peak.Load(), p)
 	}
 	t.Logf("200 files / 1 KiB / 10ms simulated dial: %s, %d dials, peak %d", time.Since(started), fixture.dials.Load(), fixture.peak.Load())
+}
+
+func TestFileWorkerCountScalesOnlyLargeUploads(t *testing.T) {
+	for _, tc := range []struct {
+		direction   string
+		files, want int
+	}{
+		{"upload", 0, 0}, {"upload", 1, 1}, {"upload", 3, 3},
+		{"upload", 4, 4}, {"upload", 127, 4}, {"upload", 128, 8},
+		{"upload", 10000, 8}, {"download", 10000, 4},
+	} {
+		if got := fileWorkerCount(tc.direction, tc.files); got != tc.want {
+			t.Errorf("%s / %d files: got %d workers, want %d", tc.direction, tc.files, got, tc.want)
+		}
+	}
+}
+
+func TestFastUploadQueueCanFinishBeforeAllBaseWorkersConnect(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	s, _, _ := recoverableService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client := &sftp.Client{}
+	dial := func(context.Context) (*sftp.Client, func(), error) { return client, func() {}, nil }
+	j := newJob(ctx, cancel, Progress{ID: "fast", Direction: "upload"}, dial)
+	files := make([]transferFile, 128)
+	for i := range files {
+		name := fmt.Sprintf("/fast/%d", i)
+		files[i] = transferFile{path: name, target: name, size: 1, run: func(child *job, _ *sftp.Client) error { child.copied++; return nil }}
+	}
+	if err := s.parallelFiles(j, files); err != nil || j.copied != 128 {
+		t.Fatalf("expansion waited indefinitely after the queue drained: copied=%d error=%v", j.copied, err)
+	}
+}
+
+func TestLargeUploadCompletesWhenServerRejectsExtraConnections(t *testing.T) {
+	s, events, fixture := recoverableService(t)
+	prepare := s.prepare
+	var attempts atomic.Int32
+	expansionTried := make(chan struct{})
+	s.prepare = func(id string) (ClientDialer, error) {
+		dial, err := prepare(id)
+		return func(ctx context.Context) (*sftp.Client, func(), error) {
+			// One directory connection followed by four accepted file workers.
+			if n := attempts.Add(1); n > 5 {
+				if n == 9 {
+					close(expansionTried)
+				}
+				return nil, nil, fmt.Errorf("server connection limit reached")
+			}
+			return dial(ctx)
+		}, err
+	}
+	base := t.TempDir()
+	source, target := filepath.Join(base, "source"), filepath.Join(base, "remote")
+	for i := range 128 {
+		putFile(t, filepath.Join(source, fmt.Sprintf("%03d.txt", i)), []byte("fixture"))
+		putFile(t, filepath.Join(target, "source", fmt.Sprintf("%03d.txt", i)), []byte("previous"))
+	}
+	id, err := s.Upload("limited", []string{source}, remoteName(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := waitTransfer(t, events, id, func(ev event) {
+		if conflict, ok := ev.data.(Conflict); ok {
+			select {
+			case <-expansionTried:
+			case <-time.After(5 * time.Second):
+				t.Fatal("additional workers did not attempt expansion")
+			}
+			if err := s.ResolveConflict(conflict.ID, "overwrite_all"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if p.Status != "completed" || p.FilesDone != 128 || p.FilesTotal != 128 || attempts.Load() != 9 || fixture.peak.Load() > 4 || fixture.active.Load() != 0 {
+		t.Fatalf("failed expansion lost files or leaked connections: attempts=%d peak=%d active=%d progress=%+v", attempts.Load(), fixture.peak.Load(), fixture.active.Load(), p)
+	}
+	for i := range 128 {
+		assertContent(t, filepath.Join(target, "source", fmt.Sprintf("%03d.txt", i)), []byte("fixture"))
+	}
 }
 
 func waitConflict(t *testing.T, events <-chan event, id string) Conflict {

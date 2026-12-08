@@ -10,7 +10,7 @@ import (
 
 // Keep standard 32 KiB SFTP packets, but overlap their round trips. A window
 // bounds outstanding data and checkpoint rollback to 512 KiB per file worker.
-// File workers remain capped at four; this is request pipelining within a file.
+// File-worker limits are separate; this is request pipelining within one file.
 const uploadRequests = 16
 const uploadWindow = uploadRequests * 32 * 1024
 

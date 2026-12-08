@@ -11,19 +11,21 @@ interface TransferProgress extends Transfer { attempt?: number; delaySeconds?: n
 
 const props = defineProps<{
   sessionId: string; username: string; terminalUser: string; connected: boolean; currentPath: string; home: string;
-  workingPath: string; entries: RemoteEntry[]; transfers: TransferProgress[]; uploadBusy?: boolean; downloadBusy?: boolean;
+  workingPath: string; entries: RemoteEntry[]; transfers: TransferProgress[]; uploadTarget?: string; uploadActive?: boolean; uploadBusy?: boolean; downloadBusy?: boolean;
   conflicts: Conflict[]; resolvingConflicts: Set<string>;
   cancellingTransfers: Set<string>;
 }>()
 const emit = defineEmits<{
   upload: [request: { paths: string[]; destination: string; sudo: boolean }];
+  uploadDirectoryEdited: [sessionId: string];
   download: [request: { path: string; destination: string }];
   resolve: [request: { id: string; choice: ConflictChoice }];
   cancel: [id: string]; remove: [id: string]; clear: []; error: [message: string];
 }>()
 const automaticRoot = computed(() => props.terminalUser === 'root' || props.username === 'root')
 const drafts = new Map<string, TransferDraft>()
-const state = ref<TransferDraft>({ sudo: false, direction: 'upload', paths: [], uploadDirectory: '', downloadPath: '', localDirectory: '', previousDirectory: '', previousWorkingPath: '' })
+const state = ref<TransferDraft>({ sudo: false, direction: 'upload', paths: [], uploadDirectory: '', downloadPath: '', localDirectory: '', previousDirectory: '', previousWorkingPath: '', previousUploadTarget: '' })
+const uploadLocked = computed(() => !!props.uploadBusy || !!props.uploadActive)
 const sudoUpload = computed(() => useSudoUpload(props.username, props.terminalUser, state.value.sudo))
 const picking = ref(false)
 const sourcePickerOpen = ref(false)
@@ -51,9 +53,9 @@ const remoteChoices = computed(() => {
   return [...choices.values()]
 })
 
-watch(() => [props.sessionId, props.currentPath, props.workingPath, props.home] as const, ([id, browsePath, workingPath]) => {
+watch(() => [props.sessionId, props.currentPath, props.workingPath, props.home, props.uploadTarget] as const, ([id, browsePath, workingPath]) => {
   const currentDirectory = workingPath || browsePath || props.home || '.'
-  const draft = transferDraftForContext(drafts.get(id), browsePath, workingPath, props.home)
+  const draft = transferDraftForContext(drafts.get(id), browsePath, workingPath, props.home, props.uploadTarget || '')
   state.value = draft
   // Store the reactive object so later cwd updates notify the rendered input,
   // while asynchronous file pickers keep their original session's draft.
@@ -68,7 +70,8 @@ function selectDownload(path: string, switchMode = true) {
 }
 async function prepareUpload(path: string, pick = true) {
   state.value.direction = 'upload'
-  state.value.uploadDirectory = path || props.currentPath || '.'
+  if (uploadLocked.value) { emit('error', '上传期间目标目录已锁定，请等待当前上传结束后再选择新目录。终端可继续自由操作。'); return }
+  setUploadDirectory(path || props.currentPath || '.')
   if (pick) chooseSources()
 }
 defineExpose({ selectDownload, prepareUpload })
@@ -107,8 +110,15 @@ function setDirection(direction: 'upload' | 'download') {
     state.value.previousDirectory = path
   }
 }
+function setUploadDirectory(path: string) {
+  if (uploadLocked.value) return
+  state.value.previousUploadTarget = ''
+  state.value.previousWorkingPath = terminalDirectory.value || '.'
+  state.value.uploadDirectory = path
+  emit('uploadDirectoryEdited', props.sessionId)
+}
 function startUpload() {
-  if (!props.connected || props.uploadBusy || !state.value.paths.length || !state.value.uploadDirectory.trim()) return
+  if (!props.connected || uploadLocked.value || !state.value.paths.length || !state.value.uploadDirectory.trim()) return
   emit('upload', createUploadRequest(state.value.paths, state.value.uploadDirectory, sudoUpload.value))
 }
 function startDownload() {
@@ -139,15 +149,15 @@ function stopping(item: Transfer) { return !transferFinished(item.status) && pro
         <div v-for="path in state.paths" :key="path" :title="path"><Folder v-if="sourceKinds.get(path)" :size="13" /><File v-else :size="13" /><span>{{ baseName(path) }}</span><button aria-label="移除上传来源" :disabled="uploadBusy" @click="state.paths = state.paths.filter(source => source !== path)"><X :size="11" /></button></div>
         <small v-if="!state.paths.length"><File :size="18" /><span>选择要上传的文件或文件夹</span></small>
       </div>
-      <div class="transfer-field-heading"><label class="transfer-field-label" for="remote-upload-directory">远程目标目录</label><el-button text size="small" :disabled="!connected || uploadBusy || !terminalDirectory.trim()" @click="state.uploadDirectory = terminalDirectory">使用当前目录</el-button></div>
-      <div class="transfer-path-input"><el-input id="remote-upload-directory" v-model="state.uploadDirectory" spellcheck="false" :disabled="uploadBusy" /><el-dropdown trigger="click" popper-class="legacy-remote-menu legacy-path-picker" @command="state.uploadDirectory = $event"><el-button :disabled="!connected || uploadBusy">选择</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-for="entry in remoteChoices.filter(item => item.isDir)" :key="entry.path" :command="entry.path" :title="entry.path"><Folder :size="14" /><span>{{ entry.path }}</span></el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
-      <p class="transfer-directory-hint">目录变化只影响新任务，进行中的上传地址不变。</p>
+      <div class="transfer-field-heading"><label class="transfer-field-label" for="remote-upload-directory">远程目标目录{{ uploadLocked ? '（已锁定）' : '' }}</label><el-button text size="small" :disabled="!connected || uploadLocked || !terminalDirectory.trim()" @click="setUploadDirectory(terminalDirectory)">使用当前目录</el-button></div>
+      <div class="transfer-path-input"><el-input id="remote-upload-directory" :model-value="state.uploadDirectory" spellcheck="false" :readonly="uploadLocked" @update:model-value="setUploadDirectory" /><el-dropdown trigger="click" popper-class="legacy-remote-menu legacy-path-picker" @command="setUploadDirectory($event)"><el-button :disabled="!connected || uploadLocked">选择</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-for="entry in remoteChoices.filter(item => item.isDir)" :key="entry.path" :command="entry.path" :title="entry.path"><Folder :size="14" /><span>{{ entry.path }}</span></el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
+      <p class="transfer-directory-hint">{{ uploadLocked ? '上传中，目标目录已锁定，可继续操作终端。' : uploadTarget ? '已保留本次上传目录；下一次终端命令或点击“使用当前目录”后恢复跟随。' : '目标目录随终端变化，开始上传后锁定。' }}</p>
       <div class="transfer-upload-identity">
         <div v-if="automaticRoot" class="transfer-task-identity"><ShieldCheck :size="12" /><strong>上传身份：root{{ username === 'root' ? '（登录账号）' : '（跟随终端）' }}</strong></div>
         <el-checkbox v-else v-model="state.sudo" :disabled="!connected || uploadBusy" aria-describedby="upload-identity-hint">sudo 提权上传（root）</el-checkbox>
         <p id="upload-identity-hint" class="transfer-directory-hint">{{ username === 'root' ? '直接以 root 上传。' : sudoUpload ? '自动申请 root 权限；需要时会提示输入 sudo 密码。新建文件归 root 所有。' : `以 ${username || '登录账号'} 上传；终端切换到 root 后会自动提权。` }}</p>
       </div>
-      <el-button class="transfer-start-button" type="primary" :loading="uploadBusy" :disabled="!connected || uploadBusy || !state.paths.length || !state.uploadDirectory.trim()" @click="startUpload"><ArrowUpFromLine v-if="!uploadBusy" :size="14" />开始上传</el-button>
+      <el-button class="transfer-start-button" type="primary" :loading="uploadBusy" :disabled="!connected || uploadLocked || !state.paths.length || !state.uploadDirectory.trim()" @click="startUpload"><ArrowUpFromLine v-if="!uploadBusy" :size="14" />{{ uploadLocked ? '上传中' : '开始上传' }}</el-button>
     </div>
     <div v-else class="legacy-transfer-card" role="region" aria-label="下载到电脑">
       <div class="transfer-card-title"><strong>下载到电脑</strong></div>

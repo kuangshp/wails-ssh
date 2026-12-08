@@ -3,6 +3,7 @@ package remotearchive
 import (
 	"archive/tar"
 	"archive/zip"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,11 +13,16 @@ import (
 
 func python(t *testing.T, mode, source string) (string, error) {
 	t.Helper()
+	return pythonOnDate(t, mode, source, "20261208")
+}
+
+func pythonOnDate(t *testing.T, mode, source, day string) (string, error) {
+	t.Helper()
 	exe, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 unavailable")
 	}
-	result, err := exec.Command(exe, "-c", script, mode, source).CombinedOutput()
+	result, err := exec.Command(exe, "-c", script, mode, source, day).CombinedOutput()
 	return strings.TrimSpace(string(result)), err
 }
 func TestArchiveRoundTripNoClobber(t *testing.T) {
@@ -29,9 +35,18 @@ func TestArchiveRoundTripNoClobber(t *testing.T) {
 	if err != nil {
 		t.Fatal(result, err)
 	}
+	if filepath.Base(result) != "20261208quote's name.txt.tar.gz" {
+		t.Fatalf("unexpected first archive name: %s", result)
+	}
 	original, _ := os.ReadFile(result)
-	if _, err = python(t, "compress", source); err == nil {
-		t.Fatal("replaced existing archive")
+	if err := os.WriteFile(source, []byte("updated contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for index := 1; index <= 2; index++ {
+		next, err := python(t, "compress", source)
+		if err != nil || filepath.Base(next) != fmt.Sprintf("20261208%02dquote's name.txt.tar.gz", index) {
+			t.Fatalf("unexpected repeated archive: %s, %v", next, err)
+		}
 	}
 	after, _ := os.ReadFile(result)
 	if string(original) != string(after) {
@@ -44,6 +59,96 @@ func TestArchiveRoundTripNoClobber(t *testing.T) {
 	contents, err := os.ReadFile(filepath.Join(target, filepath.Base(source)))
 	if err != nil || string(contents) != "hello world" {
 		t.Fatal(string(contents), err)
+	}
+}
+
+func TestConcurrentArchiveNamesAndNextDayReset(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "xx")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "index.html"), []byte("website"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		path string
+		err  error
+	}
+	const count = 6
+	results := make(chan result, count)
+	for range count {
+		go func() {
+			name, err := python(t, "compress", source)
+			results <- result{name, err}
+		}()
+	}
+	names := map[string]bool{}
+	failed := false
+	for range count {
+		item := <-results
+		if item.err != nil || names[item.path] {
+			t.Errorf("concurrent compression failed or reused a name: %s, %v", item.path, item.err)
+			failed = true
+		}
+		names[item.path] = true
+	}
+	if failed {
+		return
+	}
+	for index := range count {
+		suffix := ""
+		if index > 0 {
+			suffix = fmt.Sprintf("%02d", index)
+		}
+		if !names[filepath.Join(dir, "20261208"+suffix+"xx.tar.gz")] {
+			t.Fatalf("missing archive number %d: %v", index, names)
+		}
+	}
+	next, err := pythonOnDate(t, "compress", source, "20261209")
+	if err != nil || filepath.Base(next) != "20261209xx.tar.gz" {
+		t.Fatalf("next day did not reset the archive sequence: %s, %v", next, err)
+	}
+	target, err := python(t, "extract", next)
+	if err != nil {
+		t.Fatal(target, err)
+	}
+	contents, err := os.ReadFile(filepath.Join(target, "xx", "index.html"))
+	if err != nil || string(contents) != "website" {
+		t.Fatal("directory archive contents changed", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".wails-archive-") {
+			t.Fatal("compression left a temporary file")
+		}
+	}
+}
+
+func TestArchiveSequenceKeepsTwoDigitsThroughTen(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "xx")
+	if err := os.WriteFile(source, []byte("new contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 10; index++ {
+		suffix := ""
+		if index > 0 {
+			suffix = fmt.Sprintf("%02d", index)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "20261208"+suffix+"xx.tar.gz"), []byte("existing"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := python(t, "compress", source)
+	if err != nil || filepath.Base(result) != "2026120810xx.tar.gz" {
+		t.Fatalf("unexpected archive sequence after 09: %s, %v", result, err)
 	}
 }
 func TestRejectUnsafeArchives(t *testing.T) {

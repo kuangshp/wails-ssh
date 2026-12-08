@@ -15,19 +15,26 @@ import (
 // Each extraction goes into a newly created directory; archive entries cannot
 // overwrite existing user files. Links, devices and escaping paths are rejected.
 const script = `import sys,os,tarfile,zipfile,gzip,tempfile,shutil,stat
-mode,source=sys.argv[1:]
+mode,source,day=sys.argv[1:]
 source=os.path.abspath(source)
 parent=os.path.dirname(source)
 name=os.path.basename(source)
 if source==parent: raise ValueError('the filesystem root cannot be archived')
 if mode=='compress':
-    dest=source+'.tar.gz'
     fd,tmp=tempfile.mkstemp(prefix='.wails-archive-',dir=parent)
     os.close(fd)
     try:
         with tarfile.open(tmp,'w:gz') as archive:
             archive.add(source,arcname=name,recursive=True)
-        os.link(tmp,dest)
+        index=0
+        while True:
+            suffix='' if index==0 else '%02d'%index
+            dest=os.path.join(parent,day+suffix+name+'.tar.gz')
+            try:
+                os.link(tmp,dest)
+                break
+            except FileExistsError:
+                index+=1
         print(dest)
     finally:
         os.unlink(tmp)
@@ -96,6 +103,8 @@ func Run(ctx context.Context, client *ssh.Client, source string, compress bool) 
 	if strings.TrimSpace(source) == "" || strings.ContainsRune(source, 0) {
 		return "", errors.New("无效远程路径")
 	}
+	// Use the user's local date even when the server is in another time zone.
+	day := time.Now().Format("20060102")
 	session, err := client.NewSession()
 	if err != nil {
 		return "", err
@@ -111,7 +120,9 @@ func Run(ctx context.Context, client *ssh.Client, source string, compress bool) 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- session.Run("python3 -c " + Quote(script) + " " + Quote(action) + " " + Quote(source)) }()
+	go func() {
+		done <- session.Run("python3 -c " + Quote(script) + " " + Quote(action) + " " + Quote(source) + " " + Quote(day))
+	}()
 	select {
 	case <-ctx.Done():
 		session.Close()

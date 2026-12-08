@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pkg/sftp"
 )
@@ -177,6 +178,15 @@ type transferFile struct {
 	cleanup      func(*job, error)
 }
 
+func fileWorkerCount(direction string, files int) int {
+	limit := 4
+	// Large upload queues benefit from overlapping more metadata round trips.
+	if direction == "upload" && files >= 128 {
+		limit = 8
+	}
+	return min(limit, files)
+}
+
 func (s *Service) parallelFiles(j *job, files []transferFile) error {
 	queue := make(chan transferFile, len(files))
 	for _, file := range files {
@@ -194,7 +204,12 @@ func (s *Service) parallelFiles(j *job, files []transferFile) error {
 	template := j.progress
 	workerCtx, stopWorkers := context.WithCancel(j.ctx)
 	defer stopWorkers()
-	for range min(4, len(j.files)) {
+	workers := fileWorkerCount(j.progress.Direction, len(j.files))
+	baseReady := make(chan struct{})
+	baseDone := make(chan struct{})
+	var baseConnected atomic.Int32
+	var baseFinished atomic.Int32
+	for index := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -203,6 +218,42 @@ func (s *Service) parallelFiles(j *job, files []transferFile) error {
 			// owns the transport lifetime; child operations use the soft-stop context.
 			worker := &workerConnection{ctx: j.ctx, dial: j.dial}
 			defer worker.close()
+			if workers > 4 {
+				if index < 4 {
+					defer func() {
+						if baseFinished.Add(1) == 4 {
+							close(baseDone)
+						}
+					}()
+					var connected sync.Once
+					worker.dial = func(ctx context.Context) (*sftp.Client, func(), error) {
+						client, cleanup, err := j.dial(ctx)
+						if err == nil {
+							connected.Do(func() {
+								if baseConnected.Add(1) == 4 {
+									close(baseReady)
+								}
+							})
+						}
+						return client, cleanup, err
+					}
+				} else {
+					select {
+					case <-baseReady:
+					case <-baseDone:
+						return
+					case <-workerCtx.Done():
+						return
+					}
+					if workerCtx.Err() != nil || len(queue) == 0 {
+						return
+					}
+					// Failed expansion leaves every queued file to the base pool.
+					if _, err := worker.connect(); err != nil {
+						return
+					}
+				}
+			}
 			for file := range queue {
 				errorMu.Lock()
 				failed := firstError != nil

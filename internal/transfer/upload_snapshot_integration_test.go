@@ -76,7 +76,7 @@ func TestUploadPreparedBatchSurvivesBuildDirectoryReplacement(t *testing.T) {
 	if conflictSource != filepath.Join(dist, "index.html") {
 		t.Fatalf("conflict exposed snapshot path: %s", conflictSource)
 	}
-	if fixture.dials.Load() > 5 {
+	if fixture.dials.Load() > 9 {
 		t.Fatalf("connections were not reused: %d", fixture.dials.Load())
 	}
 	for i := range assetCount {

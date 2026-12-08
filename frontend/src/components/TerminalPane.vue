@@ -9,7 +9,7 @@ import { oscWorkingDirectory, promptWorkingDirectory, promptUsername } from '../
 import { afterTerminalDrain, historyKeyAction, safeHistoryCommand, ShellHistoryTracker } from '../terminal/history'
 
 const props = defineProps<{ sessionId: string; visible: boolean }>()
-const emit = defineEmits<{ closed: [error: string]; error: [message: string]; cwd: [path: string]; user: [username: string]; command: [command: string]; history: [] }>()
+const emit = defineEmits<{ closed: [error: string]; error: [message: string]; cwd: [path: string]; interaction: []; user: [username: string]; command: [command: string]; history: [] }>()
 const host = ref<HTMLDivElement>()
 const commandTracker = new ShellHistoryTracker()
 const term = new Terminal({
@@ -97,6 +97,7 @@ async function execute(command: string) {
   requireShellInput(command)
   const version = connectionVersion
   commandTracker.reset()
+  emit('interaction')
   await transport!.write(`\x15${command}\r`)
   if (version === connectionVersion && !disposed && !ended) { emit('command', command); focus() }
 }
@@ -159,6 +160,7 @@ onMounted(() => {
   }))
   const data = term.onData(value => {
     if (disposed || ended) return
+    if (/[\r\n]/.test(value)) emit('interaction')
     commandTracker.input(value, term.buffer.active)
     void transport?.write(value)
   })

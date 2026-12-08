@@ -18,7 +18,7 @@ import { CommandHistoryCache } from './terminal/history-store'
 import { ClipboardSetText } from '../wailsjs/runtime/runtime'
 import { api, errorText, isDesktop, joinPath, listen, type Profile, type Connection, type Directory, type RemoteEntry, type Transfer, type Conflict, type ConflictChoice, type HostKey } from './api'
 
-interface Session { tabId: string; retryAttempt: number; connection: Connection; profile: Profile; status: 'connected' | 'closed' | 'reconnecting'; error: string; directory: Directory | null; pathInput: string; filesLoading: boolean; filesError: string; request: number; workingPath: string; terminalUser: string; treeEntries: RemoteEntry[] }
+interface Session { tabId: string; retryAttempt: number; connection: Connection; profile: Profile; status: 'connected' | 'closed' | 'reconnecting'; error: string; directory: Directory | null; pathInput: string; filesLoading: boolean; filesError: string; request: number; workingPath: string; terminalUser: string; uploadTarget?: string; treeEntries: RemoteEntry[] }
 const profileLibrary = useProfiles(api, fail, isDesktop)
 const { profiles, groups, pageLoading, refresh } = profileLibrary
 const sessions = ref<Session[]>([])
@@ -235,6 +235,10 @@ const transfers = ref<Transfer[]>([])
 const transferPanel = ref<InstanceType<typeof TransferPanel>>()
 const transferSubmissions = ref(new Set<string>())
 function isTransferSubmitting(direction: 'upload' | 'download', tabId = activeSession.value?.tabId) { return !!tabId && transferSubmissions.value.has(`${tabId}:${direction}`) }
+function isUploading(tabId = activeSession.value?.tabId) {
+  return !!tabId && (isTransferSubmitting('upload', tabId) || transfers.value.some(item => item.sessionId === tabId && item.direction === 'upload' && !isFinished(item.status)))
+}
+
 function clearTransfers() { transfers.value = transfers.value.filter(t => t.sessionId !== activeSession.value?.tabId || !isFinished(t.status)) }
 type TerminalHandle = { focus(): void; clear(): void; paste(text: string): void; replaceInput(command: string): Promise<void>; execute(command: string): Promise<void> }
 const terminals = new Map<string, TerminalHandle>()
@@ -246,6 +250,13 @@ async function recordCommand(session: Session, command: string) { try { await hi
 function focusTerminal() { if (view.value === 'workspace' && activeSession.value) terminals.get(activeSession.value.tabId)?.focus() }
 function clearTerminal() { if (activeSession.value) terminals.get(activeSession.value.tabId)?.clear() }
 async function newTerminal() { if (activeSession.value) await connectProfile(profiles.value.find(p=>p.id===activeSession.value!.profile.id) || activeSession.value.profile, sessionSecrets.get(activeSession.value.tabId) || undefined); else view.value = 'library' }
+function terminalInteraction(session: Session) {
+  if (!isUploading(session.tabId)) session.uploadTarget = ''
+}
+function uploadDirectoryEdited(tabId: string) {
+  const session = sessions.value.find(s => s.tabId === tabId)
+  if (session && !isUploading(tabId)) session.uploadTarget = ''
+}
 function terminalCwd(session: Session, value: string) {
   const path = value === '~' ? session.connection.home : value.startsWith('~/') ? joinPath(session.connection.home, value.slice(2)) : value
   if (!path.startsWith('/') || session.workingPath === path) return
@@ -267,10 +278,11 @@ async function copyCredentials(profile: Profile) { try { await api.CopyProfileCr
 async function submitUpload(upload: { paths: string[]; destination: string; sudo: boolean }) {
   const session = activeSession.value
   const request = createUploadRequest(upload.paths, upload.destination, !!session && useSudoUpload(session.profile.username, session.terminalUser, upload.sudo))
-  if (!session || isTransferSubmitting('upload', session.tabId) || !request.paths.length || !request.destination) return
+  if (!session || isUploading(session.tabId) || !request.paths.length || !request.destination) return
   const connectionId = session.connection.id
   const stillConnected = () => sessions.value.some(s => s.tabId === session.tabId && s.connection.id === connectionId && s.status === 'connected')
   const submissionKey = `${session.tabId}:upload`
+  session.uploadTarget = request.destination
   transferSubmissions.value.add(submissionKey)
   let sudoPassword = ''
   try {
@@ -376,6 +388,8 @@ onMounted(() => {
     const tabId = connectionTabs.get(raw.sessionId)
     if (!tabId) return // Events from another window belong to that window.
     const event = { ...raw, sessionId: tabId }
+    const owner = sessions.value.find(session => session.tabId === tabId)
+    if (owner && event.direction === 'upload' && !isFinished(event.status) && event.destination && !owner.uploadTarget) owner.uploadTarget = event.destination
     if (isFinished(event.status)) cancellingTransfers.value.delete(event.id)
     if (connectionTabs.has(raw.sessionId) && !sessions.value.some(s => s.tabId === event.sessionId)) {
       if (!isFinished(event.status) && !cancelledJobs.has(event.id)) { cancelledJobs.add(event.id); void api.CancelTransfer(event.id).catch(fail) }
@@ -439,11 +453,11 @@ onBeforeUnmount(() => { for (const session of sessions.value) fileAccess.forget(
           <RemoteFilePanel v-if="activeSession" :access-key="remoteAccessKey(activeSession)" :operation-user="activeSession.profile.username==='root' || activeSession.terminalUser==='root' ? 'root' : activeSession.profile.username" :list-directory="directoryReader(activeSession)" :session-id="activeSession.connection.id" :home="activeSession.connection.home" :directory="activeSession.directory" :loading="activeSession.filesLoading" :error="activeSession.filesError" :connected="activeSession.status==='connected'" :working-path="activeSession.workingPath" @navigate="loadDirectory(activeSession,$event)" @refresh="loadDirectory(activeSession,$event)" @select="selectedRemote=$event; transferPanel?.selectDownload($event.path,false)" @action="handleRemoteAction" @upload="transferPanel?.prepareUpload($event)" @download="transferPanel?.selectDownload($event)" @terminal="terminalDirectory" @copy="copy" @entries="activeSession.treeEntries=$event" />
           <main class="terminal-column">
             <div class="terminal-tabs-row"><div class="terminal-tabs"><div v-for="session in sessions" :key="session.tabId" class="terminal-tab" :class="{active:activeId===session.tabId}"><button @click="showSession(session)"><span class="tab-indicator" :class="{offline:session.status!=='connected'}"/>{{session.connection.name}}<small v-if="sessionConflictCount(session.tabId)" class="transfer-pending-count" title="有文件冲突待处理">{{sessionConflictCount(session.tabId)}}</small></button><button class="close-terminal" aria-label="关闭终端" @click="closeSession(session)"><X :size="13" /></button></div></div><el-button text aria-label="新建终端" title="为当前主机新建终端" :disabled="connecting!==null" @click="newTerminal"><Plus :size="17" /></el-button><el-button text :disabled="!activeSession" @click="clearTerminal">清屏</el-button><el-button v-if="activeSession?.status==='closed'" text :disabled="connecting!==null" @click="reconnect(activeSession)">重新连接</el-button><el-button text aria-label="命令历史" title="命令历史" :disabled="!activeSession" @click="openHistory()"><History :size="16" /></el-button></div>
-            <div class="terminal-stack"><div v-for="session in sessions" v-show="session.tabId===activeId" :key="session.tabId" class="terminal-instance"><TerminalPane :ref="instance=>registerTerminal(session.tabId,instance)" :session-id="session.connection.id" :visible="view==='workspace' && session.tabId===activeId" @cwd="terminalCwd(session,$event)" @user="remoteUserChanged(session,$event)" @command="recordCommand(session,$event)" @history="openHistory(session)" @closed="terminalClosed(session,$event)" @error="notify($event,'error')" /><div v-if="session.status!=='connected'" class="terminal-disconnected"><Unplug :size="15"/><span>{{session.error || '会话已结束'}}</span><el-button v-if="session.status==='reconnecting'" text @click="cancelReconnect(session)">取消重连</el-button><el-button v-else text @click="reconnect(session)">重新连接</el-button></div></div><div v-if="!sessions.length" class="terminal-empty">当前没有打开的终端<el-button @click="view='library'">主机库</el-button></div></div>
+            <div class="terminal-stack"><div v-for="session in sessions" v-show="session.tabId===activeId" :key="session.tabId" class="terminal-instance"><TerminalPane :ref="instance=>registerTerminal(session.tabId,instance)" :session-id="session.connection.id" :visible="view==='workspace' && session.tabId===activeId" @cwd="terminalCwd(session,$event)" @interaction="terminalInteraction(session)" @user="remoteUserChanged(session,$event)" @command="recordCommand(session,$event)" @history="openHistory(session)" @closed="terminalClosed(session,$event)" @error="notify($event,'error')" /><div v-if="session.status!=='connected'" class="terminal-disconnected"><Unplug :size="15"/><span>{{session.error || '会话已结束'}}</span><el-button v-if="session.status==='reconnecting'" text @click="cancelReconnect(session)">取消重连</el-button><el-button v-else text @click="reconnect(session)">重新连接</el-button></div></div><div v-if="!sessions.length" class="terminal-empty">当前没有打开的终端<el-button @click="view='library'">主机库</el-button></div></div>
           </main>
         </div>
       </div>
-      <TransferPanel ref="transferPanel" :username="activeSession?.profile.username || ''" :terminal-user="activeSession?.terminalUser || ''" :cancelling-transfers="cancellingTransfers" :upload-busy="isTransferSubmitting('upload')" :download-busy="isTransferSubmitting('download')" :conflicts="conflicts" :resolving-conflicts="resolvingConflicts" @resolve="resolveConflict" :session-id="activeSession?.tabId || ''" :connected="activeSession?.status==='connected'" :current-path="activeSession?.directory?.path || activeSession?.connection.home || '/'" :home="activeSession?.connection.home || '/'" :working-path="activeSession?.workingPath || '/'" :entries="activeSession?.treeEntries || []" :transfers="transfers" @upload="submitUpload" @download="submitDownload" @cancel="cancelTransfer" @remove="transfers=transfers.filter(t=>t.id!==$event || !isFinished(t.status))" @clear="clearTransfers" @error="notify($event,'error')" />
+      <TransferPanel ref="transferPanel" :upload-active="isUploading()" :upload-target="activeSession?.uploadTarget || ''" @upload-directory-edited="uploadDirectoryEdited" :username="activeSession?.profile.username || ''" :terminal-user="activeSession?.terminalUser || ''" :cancelling-transfers="cancellingTransfers" :upload-busy="isTransferSubmitting('upload')" :download-busy="isTransferSubmitting('download')" :conflicts="conflicts" :resolving-conflicts="resolvingConflicts" @resolve="resolveConflict" :session-id="activeSession?.tabId || ''" :connected="activeSession?.status==='connected'" :current-path="activeSession?.directory?.path || activeSession?.connection.home || '/'" :home="activeSession?.connection.home || '/'" :working-path="activeSession?.workingPath || '/'" :entries="activeSession?.treeEntries || []" :transfers="transfers" @upload="submitUpload" @download="submitDownload" @cancel="cancelTransfer" @remove="transfers=transfers.filter(t=>t.id!==$event || !isFinished(t.status))" @clear="clearTransfers" @error="notify($event,'error')" />
     </section>
 
     <ProfileEditorDialog
