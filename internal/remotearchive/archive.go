@@ -99,9 +99,32 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func Run(ctx context.Context, client *ssh.Client, source string, compress bool) (string, error) {
+const startedMarker = "__WAILS_ARCHIVE_STARTED__"
+
+type AuthorizationError struct{ Message string }
+
+func (e *AuthorizationError) Error() string { return e.Message }
+
+func archiveCommand(source, action, day string, sudo bool, password string) string {
+	command := "python3 -c " + Quote(script) + " " + Quote(action) + " " + Quote(source) + " " + Quote(day)
+	if !sudo {
+		return command
+	}
+	// The marker distinguishes sudo rejection from errors in Python or the archive.
+	command = "printf '%s\\n' " + Quote(startedMarker) + " >&2\nexec " + command
+	flag := "-n"
+	if password != "" {
+		flag = "-S -p ''"
+	}
+	return "set +x\nexec sudo " + flag + " -u root -- sh -c " + Quote(command)
+}
+
+func Run(ctx context.Context, client *ssh.Client, source string, compress, sudo bool, password string) (string, error) {
 	if strings.TrimSpace(source) == "" || strings.ContainsRune(source, 0) {
 		return "", errors.New("无效远程路径")
+	}
+	if len(password) > 4096 || strings.ContainsAny(password, "\r\n\x00") {
+		return "", errors.New("sudo 密码过长或包含换行、空字符")
 	}
 	// Use the user's local date even when the server is in another time zone.
 	day := time.Now().Format("20060102")
@@ -113,6 +136,10 @@ func Run(ctx context.Context, client *ssh.Client, source string, compress bool) 
 	var stdout, stderr limitedBuffer
 	session.Stdout = &stdout
 	session.Stderr = &stderr
+	if sudo && password != "" {
+		// Credentials go only to sudo's stdin, never to argv or terminal history.
+		session.Stdin = strings.NewReader(password + "\n")
+	}
 	action := "extract"
 	if compress {
 		action = "compress"
@@ -121,7 +148,7 @@ func Run(ctx context.Context, client *ssh.Client, source string, compress bool) 
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- session.Run("python3 -c " + Quote(script) + " " + Quote(action) + " " + Quote(source) + " " + Quote(day))
+		done <- session.Run(archiveCommand(source, action, day, sudo, password))
 	}()
 	select {
 	case <-ctx.Done():
@@ -129,7 +156,15 @@ func Run(ctx context.Context, client *ssh.Client, source string, compress bool) 
 		return "", fmt.Errorf("压缩操作中断：%w", ctx.Err())
 	case err := <-done:
 		if err != nil {
-			return "", fmt.Errorf("远程压缩操作失败（需要 Python 3）：%s: %w", strings.TrimSpace(stderr.String()), err)
+			diagnostic := stderr.String()
+			if sudo && !strings.Contains(diagnostic, startedMarker) {
+				var exit *ssh.ExitError
+				if errors.As(err, &exit) && exit.ExitStatus() == 1 {
+					return "", &AuthorizationError{Message: "sudo 认证失败，请输入当前登录账号的 sudo 密码。" + strings.TrimSpace(diagnostic)}
+				}
+			}
+			diagnostic = strings.TrimSpace(strings.ReplaceAll(diagnostic, startedMarker+"\n", ""))
+			return "", fmt.Errorf("远程归档操作失败：%s: %w", diagnostic, err)
 		}
 	}
 	return strings.TrimSpace(stdout.String()), nil

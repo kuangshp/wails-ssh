@@ -12,7 +12,7 @@ export function ChmodRemote(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function CommandHistory(arg1:number):Promise<Array<string>>;
 
-export function CompressRemote(arg1:string,arg2:string):Promise<string>;
+export function CompressRemote(arg1:string,arg2:string,arg3:string):Promise<main.RemoteArchiveResult>;
 
 export function Connect(arg1:number,arg2:string,arg3:number,arg4:number):Promise<model.Connection>;
 
@@ -32,7 +32,7 @@ export function Disconnect(arg1:string):Promise<void>;
 
 export function Download(arg1:string,arg2:string,arg3:string):Promise<string>;
 
-export function ExtractRemote(arg1:string,arg2:string):Promise<string>;
+export function ExtractRemote(arg1:string,arg2:string,arg3:string):Promise<main.RemoteArchiveResult>;
 
 export function GetAppInfo():Promise<model.AppInfo>;
 

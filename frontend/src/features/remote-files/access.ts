@@ -39,7 +39,7 @@ export class RemoteFileAccess {
     } finally { password = '' }
   }
 
-  async run<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  async run<T>(id: string, operation: (isCurrent: () => boolean) => Promise<T>): Promise<T> {
     let state = this.states.get(id)
     if (state?.failed) {
       this.setMode(id, state.sudo, true)
@@ -48,7 +48,7 @@ export class RemoteFileAccess {
     try {
       await state?.ready
       if (this.states.get(id) !== state) throw new RemoteAccessChanged()
-      return await operation()
+      return await operation(() => this.states.get(id) === state)
     } catch (error) {
       if (state) state.failed = true
       throw error
@@ -56,4 +56,27 @@ export class RemoteFileAccess {
   }
 
   forget(id: string) { this.states.delete(id) }
+}
+
+type ArchiveResult = Awaited<ReturnType<typeof api.CompressRemote>>
+
+export async function runRemoteArchive(
+  operation: (password: string) => Promise<ArchiveResult>,
+  requestPassword: (message: string) => Promise<string | undefined>,
+  isCurrent: () => boolean,
+): Promise<string> {
+  let password = ''
+  try {
+    while (true) {
+      if (!isCurrent()) throw new RemoteAccessChanged()
+      const result = await operation(password)
+      password = ''
+      if (!isCurrent()) throw new RemoteAccessChanged()
+      if (result.allowed) return result.path
+      const answer = await requestPassword(result.message)
+      if (!isCurrent()) throw new RemoteAccessChanged()
+      if (answer === undefined) throw new Error('已取消远程压缩或解压认证')
+      password = answer
+    }
+  } finally { password = '' }
 }

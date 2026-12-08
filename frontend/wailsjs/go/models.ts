@@ -60,7 +60,23 @@ export namespace localfiles {
 }
 
 export namespace main {
-	
+
+	export class RemoteArchiveResult {
+	    path: string;
+	    allowed: boolean;
+	    message: string;
+
+	    static createFrom(source: any = {}) {
+	        return new RemoteArchiveResult(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.allowed = source["allowed"];
+	        this.message = source["message"];
+	    }
+	}
 	export class SudoUploadAuthorization {
 	    allowed: boolean;
 	    message: string;
@@ -78,17 +94,17 @@ export namespace main {
 	export class UploadSelection {
 	    native: boolean;
 	    entries: localfiles.Entry[];
-	
+
 	    static createFrom(source: any = {}) {
 	        return new UploadSelection(source);
 	    }
-	
+
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.native = source["native"];
 	        this.entries = this.convertValues(source["entries"], localfiles.Entry);
 	    }
-	
+
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;

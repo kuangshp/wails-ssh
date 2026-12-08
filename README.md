@@ -63,7 +63,7 @@ npm run dev
 - 进行中的上传、下载及重试任务均有明确的“停止传输”按钮；点击后显示“正在停止”，收到任务结束事件后显示“已停止”。停止只作用于该任务，已完成的文件保留。
 - 同名文件可选择覆盖、跳过、全部覆盖、全部跳过或取消（“全部”仅作用于当前任务）；写入临时文件后替换目标，兼容服务器使用备份和失败回滚。
 - 传输进度使用增量汇总并限频更新，显示文件完成数、跳过数和活动文件数；限制同一主机同时握手数，避免大量小文件触发连接风暴。心跳等待期间若数据仍在接收，不会误判为掉线。
-- 远程压缩按本机当天日期命名为 `YYYYMMDD原名称.tar.gz`，同日重复依次使用 `YYYYMMDD01原名称.tar.gz`、`YYYYMMDD02原名称.tar.gz`，并发压缩也不会覆盖已有文件；跨日重新从无编号开始。解压 tar / tar.gz / tar.bz2 / tar.xz / zip / gzip 到新的独立目录。服务器需安装 Python 3；不覆盖现存解压目录，拒绝越界路径、链接及特殊文件。
+- 远程压缩按本机当天日期命名为 `YYYYMMDD原名称.tar.gz`，同日重复依次使用 `YYYYMMDD01原名称.tar.gz`、`YYYYMMDD02原名称.tar.gz`，并发压缩也不会覆盖已有文件；跨日重新从无编号开始。解压 tar / tar.gz / tar.bz2 / tar.xz / zip / gzip 到新的独立目录。服务器需安装 Python 3；不覆盖现存解压目录，拒绝越界路径、链接及特殊文件。压缩和解压同样跟随文件操作身份：root 登录直接执行，`sudo -i` 后通过独立 sudo 命令以 root 执行，服务器需允许 root 归档命令；需要时会另行提示 sudo 密码，密码不保存，退出 root 后恢复普通账号权限。
 - 导入 OpenSSH config 的具体 `Host` 条目以及旧版云桥 SQLite 连接数据。
 
 ## 数据与迁移
@@ -107,7 +107,7 @@ make bindings
 
 `.github/workflows/build.yml` 在 macOS Apple Silicon、macOS Intel 和 Windows x64 上调用相同检查入口，再原生构建、上传产物。Windows 同时生成 NSIS 安装版和便携版。推送与 `wails.json` 中 `info.productVersion` 一致的 `v版本号` 标签后，三个平台检查和构建全部成功才自动创建 GitHub Release，附带安装包、压缩包和 SHA-256 校验文件。当前未配置发布者证书签名或 Apple 公证，Linux 尚未纳入构建矩阵。
 
-发布新版本：更新 `wails.json` 的 `info.productVersion`、`app.go` 的 `version` 常量、`frontend/package.json` 与 `frontend/package-lock.json` 的版本，以及 `docs/release-notes.md`，提交后推送分支和版本标签，例如 `git tag v0.1.2 && git push origin main v0.1.2`。发布结果需在 GitHub Actions 和 Releases 核对。
+发布新版本：更新 `wails.json` 的 `info.productVersion`、`app.go` 的 `version` 常量、`frontend/package.json` 与 `frontend/package-lock.json` 的版本，以及 `docs/release-notes.md`，提交后推送分支和版本标签，例如 `git tag v0.1.3 && git push origin main v0.1.3`。发布结果需在 GitHub Actions 和 Releases 核对。
 
 测试使用临时 SQLite、本地 SSH/SFTP 服务和临时文件，不读取你的连接密码或连接外部服务器。覆盖认证与主机密钥、PTY、传输冲突/取消/回滚、递归文件操作、只读文件中断恢复和压缩包路径检查；前端覆盖接口适配、刷新乱序、凭据查看、命令历史和上传目标隔离。
 

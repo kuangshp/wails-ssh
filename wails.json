@@ -13,7 +13,7 @@
   "info": {
     "companyName": "Derui",
     "productName": "云桥",
-    "productVersion": "0.1.2",
+    "productVersion": "0.1.3",
     "copyright": "Copyright © 2026",
     "comments": "SSH 终端与 SFTP 文件管理"
   }

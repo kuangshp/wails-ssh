@@ -18,8 +18,8 @@ export function CommandHistory(arg1) {
   return window['go']['main']['App']['CommandHistory'](arg1);
 }
 
-export function CompressRemote(arg1, arg2) {
-  return window['go']['main']['App']['CompressRemote'](arg1, arg2);
+export function CompressRemote(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CompressRemote'](arg1, arg2, arg3);
 }
 
 export function Connect(arg1, arg2, arg3, arg4) {
@@ -58,8 +58,8 @@ export function Download(arg1, arg2, arg3) {
   return window['go']['main']['App']['Download'](arg1, arg2, arg3);
 }
 
-export function ExtractRemote(arg1, arg2) {
-  return window['go']['main']['App']['ExtractRemote'](arg1, arg2);
+export function ExtractRemote(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ExtractRemote'](arg1, arg2, arg3);
 }
 
 export function GetAppInfo() {

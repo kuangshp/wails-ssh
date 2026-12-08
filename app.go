@@ -18,7 +18,7 @@ import (
 	"wails-ssh/internal/transfer"
 )
 
-const version = "0.1.2"
+const version = "0.1.3"
 
 type App struct {
 	ctx          context.Context
@@ -385,23 +385,31 @@ func (a *App) ResolveConflict(id, choice string) error {
 	}
 	return a.transfers.ResolveConflict(id, choice)
 }
-func (a *App) CompressRemote(id, path string) (string, error) {
-	if err := a.ready(); err != nil {
-		return "", err
-	}
-	client, err := a.ssh.SSH(id)
-	if err != nil {
-		return "", err
-	}
-	return remotearchive.Run(a.ctx, client, path, true)
+
+type RemoteArchiveResult struct {
+	Path    string `json:"path"`
+	Allowed bool   `json:"allowed"`
+	Message string `json:"message"`
 }
-func (a *App) ExtractRemote(id, path string) (string, error) {
+
+func (a *App) CompressRemote(id, path, password string) (RemoteArchiveResult, error) {
+	return a.remoteArchive(id, path, password, true)
+}
+func (a *App) ExtractRemote(id, path, password string) (RemoteArchiveResult, error) {
+	return a.remoteArchive(id, path, password, false)
+}
+func (a *App) remoteArchive(id, path, password string, compress bool) (RemoteArchiveResult, error) {
 	if err := a.ready(); err != nil {
-		return "", err
+		return RemoteArchiveResult{}, err
 	}
-	client, err := a.ssh.SSH(id)
+	client, sudo, err := a.ssh.FileSSH(id)
 	if err != nil {
-		return "", err
+		return RemoteArchiveResult{}, err
 	}
-	return remotearchive.Run(a.ctx, client, path, false)
+	result, err := remotearchive.Run(a.ctx, client, path, compress, sudo, password)
+	var authorization *remotearchive.AuthorizationError
+	if errors.As(err, &authorization) {
+		return RemoteArchiveResult{Message: authorization.Error()}, nil
+	}
+	return RemoteArchiveResult{Path: result, Allowed: err == nil}, err
 }

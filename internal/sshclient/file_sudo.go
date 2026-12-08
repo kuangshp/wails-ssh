@@ -2,9 +2,29 @@ package sshclient
 
 import (
 	"context"
+	"errors"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
+
+// FileSSH uses the same identity as the file browser, including its authorization
+// gate. A terminal's sudo shell never changes the underlying SSH login account.
+func (m *Manager) FileSSH(id string) (*ssh.Client, bool, error) {
+	s, err := m.get(id)
+	if err != nil {
+		return nil, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false, errors.New("连接已关闭")
+	}
+	if s.fileSudo && s.fileClient == nil {
+		return nil, false, errors.New("root 文件连接尚未授权或已断开，请重新认证")
+	}
+	return s.client, s.fileSudo, nil
+}
 
 // SetRemoteSudo scopes one authorized file-browser connection to this terminal.
 // No sudo password is retained after startup, and ordinary uploads are separate.

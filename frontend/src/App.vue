@@ -13,7 +13,7 @@ import TransferPanel from './components/TransferPanel.vue'
 import { remoteParent, type RemoteAction } from './remote-files'
 import { createUploadRequest } from './transfer-draft'
 import { useProfiles } from './features/profiles/useProfiles'
-import { RemoteFileAccess } from './features/remote-files/access'
+import { RemoteFileAccess, runRemoteArchive } from './features/remote-files/access'
 import { CommandHistoryCache } from './terminal/history-store'
 import { ClipboardSetText } from '../wailsjs/runtime/runtime'
 import { api, errorText, isDesktop, joinPath, listen, type Profile, type Connection, type Directory, type RemoteEntry, type Transfer, type Conflict, type ConflictChoice, type HostKey } from './api'
@@ -37,7 +37,7 @@ const privateKeyOnly = ref(false)
 const featureNotice = ref('')
 const connecting = ref<number | null>(null)
 const showInfo = ref(false)
-const info = ref({ version: '0.1.2', dataDir: '' })
+const info = ref({ version: '0.1.3', dataDir: '' })
 const filtered = computed(() => profiles.value.filter(profile => {
   const matchesSearch = `${profile.name} ${profile.host} ${profile.username} ${profile.remark}`.toLowerCase().includes(search.value.toLowerCase())
   return matchesSearch && (selectedGroup.value === '*' || profile.groupName === selectedGroup.value) && (!recentOnly.value || !!profile.lastConnectedAt) && (!privateKeyOnly.value || profile.authKind === 'private_key')
@@ -229,7 +229,22 @@ async function submitRemote() {
   } catch (error) { fail(error) } finally { saving.value = false }
 }
 const archiving = ref(false)
-async function archiveRemote(entry: RemoteEntry, extract = false) { const session = activeSession.value; if (!session || archiving.value) return; archiving.value = true; try { const result = extract ? await api.ExtractRemote(session.connection.id, entry.path) : await api.CompressRemote(session.connection.id, entry.path); await loadDirectory(session, remoteParent(entry.path)); notify(`${extract ? '已解压到' : '已创建归档'} ${result}`) } catch (error) { fail(error) } finally { archiving.value = false } }
+async function archiveRemote(entry: RemoteEntry, extract = false) {
+  const session = activeSession.value
+  if (!session || archiving.value || session.status !== 'connected') return
+  const id = session.connection.id, username = session.terminalUser
+  const isCurrent = () => sessions.value.includes(session) && session.connection.id === id && session.terminalUser === username && session.status === 'connected'
+  archiving.value = true
+  try {
+    const result = await fileAccess.run(id, accessCurrent => runRemoteArchive(
+      password => extract ? api.ExtractRemote(id, entry.path, password) : api.CompressRemote(id, entry.path, password),
+      message => promptSudoPassword(session.profile, message, extract ? '解压操作' : '压缩操作'),
+      () => accessCurrent() && isCurrent(),
+    ))
+    await loadDirectory(session, remoteParent(entry.path))
+    notify(`${extract ? '已解压到' : '已创建归档'} ${result}`)
+  } catch (error) { fail(error) } finally { archiving.value = false }
+}
 async function copy(value: string) { try { if (isDesktop()) { const copied = await ClipboardSetText(value); if (!copied) throw new Error('复制失败，请重试') } else await navigator.clipboard.writeText(value); notify('已复制') } catch (error) { fail(error) } }
 const transfers = ref<Transfer[]>([])
 const transferPanel = ref<InstanceType<typeof TransferPanel>>()
