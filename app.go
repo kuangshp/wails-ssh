@@ -18,7 +18,7 @@ import (
 	"wails-ssh/internal/transfer"
 )
 
-const version = "0.1.3"
+const version = "0.1.4"
 
 type App struct {
 	ctx          context.Context
@@ -99,7 +99,20 @@ func (a *App) DeleteProfile(id int64) error {
 	if err := a.ready(); err != nil {
 		return err
 	}
-	return a.store.Delete(id)
+	return a.store.DeleteWithCleanup(id, func(profile model.Profile, lastEndpoint bool) error {
+		if lastEndpoint {
+			if err := a.ssh.ForgetHost(profile.Host, profile.Port); err != nil {
+				return err
+			}
+		}
+		for _, sessionID := range a.ssh.ProfileSessions(id) {
+			a.transfers.CancelSession(sessionID)
+			if err := a.ssh.Disconnect(sessionID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func (a *App) ListGroups() ([]string, error) {
 	if err := a.ready(); err != nil {
@@ -327,6 +340,12 @@ func (a *App) TrustHost(host string, port int, key string) error {
 		return err
 	}
 	return a.ssh.TrustHost(host, port, key)
+}
+func (a *App) ReplaceHostKey(host string, port int, key string, previous []string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.ssh.ReplaceHostKey(host, port, key, previous)
 }
 func (a *App) ListRemote(id, path string) (model.Directory, error) {
 	if err := a.ready(); err != nil {

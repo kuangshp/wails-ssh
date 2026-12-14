@@ -14,6 +14,7 @@ import { remoteParent, type RemoteAction } from './remote-files'
 import { createUploadRequest } from './transfer-draft'
 import { useProfiles } from './features/profiles/useProfiles'
 import { RemoteFileAccess, runRemoteArchive } from './features/remote-files/access'
+import { confirmHostKey, parseHostKeyError } from './host-trust'
 import { CommandHistoryCache } from './terminal/history-store'
 import { ClipboardSetText } from '../wailsjs/runtime/runtime'
 import { api, errorText, isDesktop, joinPath, listen, type Profile, type Connection, type Directory, type RemoteEntry, type Transfer, type Conflict, type ConflictChoice, type HostKey } from './api'
@@ -37,7 +38,7 @@ const privateKeyOnly = ref(false)
 const featureNotice = ref('')
 const connecting = ref<number | null>(null)
 const showInfo = ref(false)
-const info = ref({ version: '0.1.3', dataDir: '' })
+const info = ref({ version: '0.1.4', dataDir: '' })
 const filtered = computed(() => profiles.value.filter(profile => {
   const matchesSearch = `${profile.name} ${profile.host} ${profile.username} ${profile.remark}`.toLowerCase().includes(search.value.toLowerCase())
   return matchesSearch && (selectedGroup.value === '*' || profile.groupName === selectedGroup.value) && (!recentOnly.value || !!profile.lastConnectedAt) && (!privateKeyOnly.value || profile.authKind === 'private_key')
@@ -64,18 +65,40 @@ const newGroup = ref(false)
 const groupName = ref('')
 async function saveGroup() { if (saving.value) return; if (!groupName.value.trim()) return; saving.value = true; try { await api.CreateGroup(groupName.value.trim()); newGroup.value = false; await refresh(); selectGroup(groupName.value.trim()); groupName.value = ''; notify('分组已创建') } catch (error) { fail(error) } finally { saving.value = false } }
 const deleteProfile = ref<Profile | null>(null)
-async function removeProfile() { if (saving.value) return; if (!deleteProfile.value) return; saving.value = true; try { await api.DeleteProfile(deleteProfile.value.id); deleteProfile.value = null; await refresh(); notify('连接配置已删除') } catch (error) { fail(error) } finally { saving.value = false } }
+const deletingProfiles = new Set<number>()
+async function removeProfile() {
+  const profile = deleteProfile.value
+  if (saving.value || !profile) return
+  saving.value = true
+  deletingProfiles.add(profile.id)
+  const related = sessions.value.filter(session => session.profile.id === profile.id)
+  related.forEach(session => stopReconnect(session.tabId))
+  try {
+    await api.DeleteProfile(profile.id)
+    historyCache.forget(profile.id)
+    delete historyByProfile.value[profile.id]
+    if (related.some(session => session.tabId === historySessionId.value)) { historyOpen.value = false; historySessionId.value = ''; commandText.value = '' }
+    await Promise.all(related.map(closeSession))
+    if (authPrompt.value?.id === profile.id) { authPrompt.value = null; authSecret.value = '' }
+    if (trustPrompt.value?.profile.id === profile.id) trustPrompt.value = null
+    if (editor.value?.id === profile.id) editor.value = null
+    deleteProfile.value = null
+    await refresh()
+    notify('连接及关联的本地数据已删除')
+  } catch (error) { fail(error) } finally { deletingProfiles.delete(profile.id); saving.value = false }
+}
 async function importConfig(legacy = false) { try { const result = legacy ? await api.ImportLegacyDatabase() : await api.ImportSSHConfig(); await refresh(); const count = typeof result === 'number' ? result : (result || []).length; if (count) notify(`已导入 ${count} 个连接`) } catch (error) { fail(error) } }
 const authPrompt = ref<Profile | null>(null)
 const authSecret = ref('')
 const trustPrompt = ref<{ key: HostKey; profile: Profile; secret: string } | null>(null)
 async function connectProfile(profile: Profile, secret?: string) {
-  if (connecting.value !== null) return
+  if (connecting.value !== null || deletingProfiles.has(profile.id)) return
   if (!isDesktop()) return fail(new Error('请在 云桥桌面应用中连接服务器。浏览器仅提供界面预览。'))
   if (secret === undefined && !profile.hasSecret && profile.authKind === 'password') { authPrompt.value = profile; authSecret.value = ''; return }
   connecting.value = profile.id
   try {
     const connection = await api.Connect(profile.id, secret || '', 100, 30)
+    if (deletingProfiles.has(profile.id) || !profiles.value.some(item => item.id === profile.id)) { await api.Disconnect(connection.id); return }
     const session: Session = { tabId: connection.id, retryAttempt: 0, connection, profile: { ...profile }, status: 'connected', error: '', directory: null, pathInput: connection.home || '.', filesLoading: false, filesError: '', request: 0, workingPath: connection.home || '.', terminalUser: profile.username, treeEntries: [] }
     sessionSecrets.set(session.tabId, secret || ''); connectionTabs.set(connection.id, session.tabId)
     sessions.value.push(session); activeId.value = session.tabId; view.value = 'workspace'
@@ -84,12 +107,12 @@ async function connectProfile(profile: Profile, secret?: string) {
     void loadHistory(profile.id)
     void refresh()
   } catch (error) {
-    const message = errorText(error); const marker = message.indexOf('HOST_KEY_UNKNOWN:')
-    if (marker >= 0) { try { trustPrompt.value = { key: JSON.parse(message.slice(marker + 'HOST_KEY_UNKNOWN:'.length)), profile, secret: secret || '' }; authPrompt.value = null } catch { fail(error) } }
+    const message = errorText(error); const key = parseHostKeyError(message)
+    if (key) { trustPrompt.value = { key, profile: { ...profile }, secret: secret || '' }; authPrompt.value = null }
     else { fail(error); if (profile.authKind === 'private_key' && !secret) { authPrompt.value = profile; authSecret.value = '' } }
   } finally { connecting.value = null }
 }
-async function acceptHost() { if (!trustPrompt.value) return; const pending = trustPrompt.value; saving.value = true; try { await api.TrustHost(pending.key.host, pending.key.port, pending.key.key); trustPrompt.value = null; await connectProfile(pending.profile, pending.secret) } catch (error) { fail(error) } finally { saving.value = false } }
+async function acceptHost() { if (!trustPrompt.value) return; const pending = trustPrompt.value; saving.value = true; try { await confirmHostKey(api, pending.key); trustPrompt.value = null; await connectProfile(pending.profile, pending.secret) } catch (error) { fail(error) } finally { saving.value = false } }
 function isNetworkClosure(error: string) {
   return /(?:EOF|connection (?:reset|closed|lost)|broken pipe|closed network|network is unreachable|timed? ?out|timeout|without exit status or exit signal|心跳超时|连接已断开)/i.test(error)
 }
@@ -120,7 +143,7 @@ function remoteUserChanged(session: Session, username: string) {
   void loadDirectory(session, session.workingPath, ready)
 }
 function terminalClosed(session: Session, error: string) {
-  if (!sessions.value.includes(session) || reconnectTokens.has(session.tabId)) return
+  if (!sessions.value.includes(session) || reconnectTokens.has(session.tabId) || deletingProfiles.has(session.profile.id)) return
   fileAccess.forget(session.connection.id)
   session.request++; session.directory = null; session.treeEntries = []
   session.status = 'closed'; session.error = error
@@ -137,6 +160,7 @@ async function closeSession(session: Session) {
   fileAccess.forget(session.connection.id)
   // Remove the tab before awaiting so pending connection results cannot revive it.
   sessions.value = sessions.value.filter(s => s.tabId !== session.tabId)
+  transferPanel.value?.forgetSession(session.tabId)
   const connectionIDs = [...connectionTabs].filter(([,tabId]) => tabId === session.tabId).map(([id]) => id)
   const closed = await Promise.allSettled(connectionIDs.map(id => api.Disconnect(id)))
   closed.forEach(result => { if (result.status === 'rejected') fail(result.reason) })
@@ -144,6 +168,9 @@ async function closeSession(session: Session) {
   taskIds.forEach(id => cancelledJobs.add(id))
   await Promise.allSettled([...taskIds].filter(id => transfers.value.some(t => t.id === id && !isFinished(t.status))).map(id => api.CancelTransfer(id)))
   conflicts.value = conflicts.value.filter(c => c.sessionId !== session.tabId && !taskIds.has(c.id))
+  transfers.value = transfers.value.filter(task => task.sessionId !== session.tabId)
+  for (const id of connectionIDs) connectionTabs.delete(id)
+  for (const id of taskIds) { cancelledJobs.delete(id); cancellingTransfers.value.delete(id) }
   selectedRemote.value = null
   if (activeId.value === session.tabId) activeId.value = sessions.value.at(-1)?.tabId || ''
   if (!sessions.value.length) view.value = 'library'
@@ -261,7 +288,7 @@ function registerTerminal(id: string, instance: unknown) { if (instance) termina
 const historyByProfile = ref<Record<number, string[]>>({})
 const historyCache = new CommandHistoryCache({ load: id => api.CommandHistory(id), save: (id, command) => api.RecordCommand(id, command) }, (id, commands) => { historyByProfile.value[id] = commands })
 async function loadHistory(profileId: number, refresh = false) { try { await historyCache.load(profileId, refresh) } catch (error) { fail(error) } }
-async function recordCommand(session: Session, command: string) { try { await historyCache.record(session.profile.id, command) } catch (error) { fail(error) } }
+async function recordCommand(session: Session, command: string) { if (deletingProfiles.has(session.profile.id)) return; try { await historyCache.record(session.profile.id, command) } catch (error) { if (!deletingProfiles.has(session.profile.id) && profiles.value.some(profile => profile.id === session.profile.id)) fail(error) } }
 function focusTerminal() { if (view.value === 'workspace' && activeSession.value) terminals.get(activeSession.value.tabId)?.focus() }
 function clearTerminal() { if (activeSession.value) terminals.get(activeSession.value.tabId)?.clear() }
 async function newTerminal() { if (activeSession.value) await connectProfile(profiles.value.find(p=>p.id===activeSession.value!.profile.id) || activeSession.value.profile, sessionSecrets.get(activeSession.value.tabId) || undefined); else view.value = 'library' }
@@ -495,9 +522,9 @@ onBeforeUnmount(() => { for (const session of sessions.value) fileAccess.forget(
     </AppDialog>
 
     <AppDialog :model-value="deleteProfile !== null" title="删除连接配置？" class="delete-confirm-dialog" :width="460" :busy="saving" @update:model-value="value => { if (!value) deleteProfile = null }">
-      <p class="delete-description">将从本地主机库移除以下连接，服务器上的文件不受影响。</p>
+      <p class="delete-description">将删除以下连接的本地数据，并关闭关联终端、取消传输；服务器上已有的文件保留。</p>
       <div class="delete-target"><span class="delete-target-icon" aria-hidden="true"><Server :size="22" /></span><div class="delete-target-details"><strong>{{deleteProfile?.name}}</strong><code>{{deleteProfile?.username}}@{{deleteProfile?.host}}:{{deleteProfile?.port}}</code></div></div>
-      <el-alert class="delete-warning" title="本机保存的凭据和命令历史也会一并删除。" type="error" show-icon :closable="false" />
+      <el-alert class="delete-warning" title="凭据、命令历史、传输记录和缓存一并删除。同地址和端口的最后一个连接删除时，也会清理云桥保存的主机信任。" type="error" show-icon :closable="false" />
       <template #footer>
         <el-button :disabled="saving" @click="deleteProfile = null">取消</el-button>
         <el-button type="danger" :loading="saving" @click="removeProfile">删除连接</el-button>
@@ -524,17 +551,18 @@ onBeforeUnmount(() => { for (const session of sessions.value) fileAccess.forget(
       </template>
     </AppDialog>
 
-    <AppDialog :model-value="trustPrompt !== null" title="确认服务器身份" :width="520" :busy="saving" @update:model-value="value => { if (!value) trustPrompt = null }">
+    <AppDialog :model-value="trustPrompt !== null" :title="trustPrompt?.key.changed ? '服务器主机密钥已变更' : '确认服务器身份'" :width="520" :busy="saving" @update:model-value="value => { if (!value) trustPrompt = null }">
       <template v-if="trustPrompt">
-        <el-alert title="这是你首次连接这台服务器" type="warning" show-icon :closable="false" />
+        <el-alert :title="trustPrompt.key.changed ? '服务器重装可能改变密钥，请确认新指纹属于你的服务器' : '这是你首次连接这台服务器'" type="warning" show-icon :closable="false" />
         <p class="dialog-description">请通过可信渠道核对 <strong>{{ trustPrompt.key.host }}:{{ trustPrompt.key.port }}</strong> 的主机密钥指纹。</p>
-        <div class="dialog-label">SHA256 指纹</div>
+        <template v-if="trustPrompt.key.changed"><div class="dialog-label">原 SHA256 指纹</div><code v-for="fingerprint in trustPrompt.key.previousFingerprints" :key="fingerprint" class="path-value">{{ fingerprint }}</code></template>
+        <div class="dialog-label">{{ trustPrompt.key.changed ? '新 SHA256 指纹' : 'SHA256 指纹' }}</div>
         <code class="path-value">{{ trustPrompt.key.fingerprint }}</code>
-        <p class="dialog-hint">确认后会在本机保存这条信任记录，后续连接将自动核验。</p>
+        <p class="dialog-hint">{{ trustPrompt.key.changed ? '确认后仅更新云桥对此地址和端口的信任，原密钥不再被云桥接受。' : '确认后会在本机保存这条信任记录，后续连接将自动核验。' }}</p>
       </template>
       <template #footer>
         <el-button :disabled="saving" @click="trustPrompt = null">取消连接</el-button>
-        <el-button type="primary" :loading="saving" @click="acceptHost"><ShieldCheck :size="15" />信任并连接</el-button>
+        <el-button type="primary" :loading="saving" @click="acceptHost"><ShieldCheck :size="15" />{{ trustPrompt?.key.changed ? '确认更换并连接' : '信任并连接' }}</el-button>
       </template>
     </AppDialog>
 

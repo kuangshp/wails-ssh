@@ -14,7 +14,7 @@ export interface LocalDirectory { path: string; parentPath: string; homePath: st
 export interface Directory { path: string; entries: RemoteEntry[] }
 export interface Transfer { sudo?: boolean; id: string; sessionId: string; direction: string; path: string; destination?: string; status: string; transferred: number; total: number; error?: string; attempt?: number; delaySeconds?: number; activeFiles?: number; filesTotal?: number; filesDone?: number; filesSkipped?: number }
 export interface Conflict { id: string; sessionId: string; source: string; target: string }
-export interface HostKey { host: string; port: number; key: string; fingerprint: string }
+export interface HostKey { host: string; port: number; key: string; fingerprint: string; changed?: boolean; previousFingerprints?: string[] }
 export type ConflictChoice = 'overwrite' | 'skip' | 'overwrite_all' | 'skip_all' | 'cancel'
 type GeneratedBackend = typeof import('../wailsjs/go/main/App')
 // Storage validates the supported authentication kinds. Keep the UI's narrower

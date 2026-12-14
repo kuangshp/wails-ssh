@@ -74,7 +74,15 @@ async function prepareUpload(path: string, pick = true) {
   setUploadDirectory(path || props.currentPath || '.')
   if (pick) chooseSources()
 }
-defineExpose({ selectDownload, prepareUpload })
+function forgetSession(id: string) {
+  const draft = drafts.get(id)
+  drafts.delete(id)
+  if (pickerDraft === draft) { pickerDraft = null; sourcePickerOpen.value = false }
+  if (state.value === draft) state.value = transferDraftForContext(undefined, '', '', '')
+  const used = new Set([...drafts.values()].flatMap(item => item.paths))
+  for (const path of sourceKinds.value.keys()) if (!used.has(path)) sourceKinds.value.delete(path)
+}
+defineExpose({ selectDownload, prepareUpload, forgetSession })
 
 async function chooseSources() {
   if (picking.value || sourcePickerOpen.value || !props.connected) return
@@ -82,6 +90,7 @@ async function chooseSources() {
   picking.value = true
   try {
     const result = await api.PickUploadSources()
+    if (![...drafts.values()].includes(draft)) return
     if (result.native) appendSources(draft, result.entries)
     else { pickerDraft = draft; sourcePickerOpen.value = true }
   } catch (error) { emit('error', errorText(error)) }
@@ -99,7 +108,7 @@ async function chooseLocalDirectory() {
   if (picking.value) return
   const draft = state.value
   picking.value = true
-  try { const path = await api.PickDownloadDirectory(); if (path) draft.localDirectory = path }
+  try { const path = await api.PickDownloadDirectory(); if (path && [...drafts.values()].includes(draft)) draft.localDirectory = path }
   catch (error) { emit('error', errorText(error)) } finally { picking.value = false }
 }
 function setDirection(direction: 'upload' | 'download') {

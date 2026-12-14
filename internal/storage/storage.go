@@ -36,6 +36,7 @@ func Open(filename string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	schema := `PRAGMA busy_timeout=5000;
  PRAGMA foreign_keys=ON;
+ PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS server_profiles (
  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, host TEXT NOT NULL,
  port INTEGER NOT NULL DEFAULT 22, username TEXT NOT NULL, auth_kind TEXT NOT NULL,
@@ -149,11 +150,47 @@ func (s *Store) Save(p model.Profile, secret string, keepSecret bool) (model.Pro
 	return s.Get(p.ID)
 }
 func (s *Store) Delete(id int64) error {
-	_, err := s.db.Exec("DELETE FROM server_profiles WHERE id=?", id)
-	return err
+	return s.DeleteWithCleanup(id, nil)
+}
+
+// Hold the transaction while related app data is removed. A failed cleanup
+// keeps the profile and credentials available for an explicit retry.
+func (s *Store) DeleteWithCleanup(id int64, cleanup func(model.Profile, bool) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	p, err := scanProfile(tx.QueryRow("SELECT "+profileColumns+" FROM server_profiles WHERE id=?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var others int
+	if err := tx.QueryRow("SELECT count(*) FROM server_profiles WHERE lower(host)=lower(?) AND port=? AND id<>?", p.Host, p.Port, id).Scan(&others); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM server_profiles WHERE id=?", id); err != nil {
+		return err
+	}
+	if cleanup != nil {
+		if err := cleanup(p, others == 0); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 func (s *Store) MarkConnected(id int64) error {
-	_, err := s.db.Exec("UPDATE server_profiles SET last_connected_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?", id)
+	result, err := s.db.Exec("UPDATE server_profiles SET last_connected_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?", id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return errors.New("连接已删除")
+	}
 	return err
 }
 

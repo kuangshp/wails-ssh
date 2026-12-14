@@ -490,7 +490,11 @@ func (m *Manager) knownHosts() (ssh.HostKeyCallback, error) {
 			return nil, err
 		}
 	}
-	return knownhosts.New(paths...)
+	check, err := knownhosts.New(paths...)
+	if err != nil {
+		return nil, err
+	}
+	return m.withHostOverrides(check)
 }
 
 func (m *Manager) hostKeyCallback(host string, port int) (ssh.HostKeyCallback, error) {
@@ -506,10 +510,14 @@ func (m *Manager) hostKeyCallback(host string, port int) (ssh.HostKeyCallback, e
 			return nil
 		}
 		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) && len(keyErr.Want) == 0 {
+		if errors.As(err, &keyErr) {
 			payload, _ := json.Marshal(map[string]interface{}{
 				"host": host, "port": port, "key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))), "fingerprint": ssh.FingerprintSHA256(key),
+				"previousFingerprints": hostFingerprints(keyErr.Want),
 			})
+			if len(keyErr.Want) != 0 {
+				return errors.New("HOST_KEY_CHANGED:" + string(payload))
+			}
 			return errors.New("HOST_KEY_UNKNOWN:" + string(payload))
 		}
 		return fmt.Errorf("服务器主机密钥与已信任记录不一致或已被撤销，连接已拒绝 (%s): %w", ssh.FingerprintSHA256(key), err)

@@ -5,6 +5,7 @@ import type { FormInstance, FormRules, InputInstance } from 'element-plus'
 import { api, errorText, type Profile, type HostKey } from '../api'
 import AppDialog from './AppDialog.vue'
 import { useCredentialReveal } from '../credential-reveal'
+import { confirmHostKey, parseHostKeyError } from '../host-trust'
 
 const props = defineProps<{
   modelValue: boolean
@@ -41,6 +42,7 @@ const originalAuth = ref({ kind: 'password', keyPath: '' })
 const testing = ref(false)
 const testResult = ref<{ success: boolean; message: string } | null>(null)
 const unknownHost = ref<HostKey | null>(null)
+let testGeneration = 0
 const section = ref('basic')
 const sections = [{id:'basic', label:'基本信息'}, {id:'connection',label:'连接设置'}, {id:'initialization',label:'初始化'}, {id:'jump',label:'跳板机'}, {id:'proxy',label:'代理设置'}, {id:'advanced',label:'高级设置'}]
 const busy = computed(() => props.saving || pickingKey.value || validating.value || testing.value)
@@ -60,6 +62,7 @@ const credentialHint = computed(() => {
 })
 
 watch(() => [props.modelValue, props.profile] as const, async ([open, profile]) => {
+  testGeneration++
   resetSecret()
   testResult.value = null
   unknownHost.value = null
@@ -73,6 +76,7 @@ watch(() => [props.modelValue, props.profile] as const, async ([open, profile]) 
 }, { immediate: true, flush: 'sync' })
 
 watch(() => [draft.authKind, draft.keyPath, saveCredential.value], resetSecret, { flush: 'sync' })
+watch(() => [draft.host, draft.port, draft.username, draft.authKind, draft.keyPath], () => { testGeneration++; unknownHost.value = null; testResult.value = null }, { flush: 'sync' })
 watch(section, hideSecret, { flush: 'sync' })
 onBeforeUnmount(resetSecret)
 
@@ -162,29 +166,31 @@ async function submit() {
 }
 async function testConnection(trust = false) {
   if (busy.value || !form.value) return
+  const generation = testGeneration
+  const current = () => props.modelValue && generation === testGeneration
   validating.value = true
   section.value = 'basic'
   await nextTick()
   const valid = await form.value.validate().catch(() => false)
   validating.value = false
-  if (!valid || !props.modelValue) return
+  if (!valid || !current()) return
   testing.value = true
   testResult.value = null
   try {
     if (trust && unknownHost.value) {
       const key = unknownHost.value
-      await api.TrustHost(key.host, key.port, key.key)
+      await confirmHostKey(api, key)
+      if (!current()) return
       unknownHost.value = null
     }
     await api.TestConnection({ ...draft, groupName: draft.groupName || '' }, secret.value, !secret.value && hasSavedCredential.value)
+    if (!current()) return
     testResult.value = { success: true, message: '连接成功，认证与远程命令正常' }
   } catch (error) {
+    if (!current()) return
     const message = errorText(error)
-    const marker = message.indexOf('HOST_KEY_UNKNOWN:')
-    if (marker >= 0) {
-      try { unknownHost.value = JSON.parse(message.slice(marker + 'HOST_KEY_UNKNOWN:'.length)); return }
-      catch { /* Show the original error below. */ }
-    }
+    const key = parseHostKeyError(message)
+    if (key) { unknownHost.value = key; return }
     testResult.value = { success: false, message }
   } finally { testing.value = false }
 }
@@ -290,10 +296,14 @@ async function testConnection(trust = false) {
       </div>
     </template>
   </el-dialog>
-  <AppDialog :model-value="!!unknownHost" title="确认服务器身份" :busy="testing" @update:model-value="value=>{if(!value)unknownHost=null}">
-    <p class="dialog-description">首次测试 {{ unknownHost?.host }}:{{ unknownHost?.port }}，请先核对主机密钥指纹。</p>
+  <AppDialog :model-value="!!unknownHost" :title="unknownHost?.changed ? '服务器主机密钥已变更' : '确认服务器身份'" :busy="testing" @update:model-value="value=>{if(!value)unknownHost=null}">
+    <el-alert v-if="unknownHost?.changed" title="服务器重装可能改变密钥，请确认新指纹属于你的服务器" type="warning" show-icon :closable="false" />
+    <p class="dialog-description">请核对 {{ unknownHost?.host }}:{{ unknownHost?.port }} 的主机密钥指纹。</p>
+    <template v-if="unknownHost?.changed"><div class="dialog-label">原 SHA256 指纹</div><code v-for="fingerprint in unknownHost.previousFingerprints" :key="fingerprint" class="path-value">{{ fingerprint }}</code></template>
+    <div class="dialog-label">{{ unknownHost?.changed ? '新 SHA256 指纹' : 'SHA256 指纹' }}</div>
     <code class="path-value">{{ unknownHost?.fingerprint }}</code>
-    <template #footer><el-button :disabled="testing" @click="unknownHost=null">取消</el-button><el-button type="primary" :loading="testing" @click="testConnection(true)">信任并测试</el-button></template>
+    <p v-if="unknownHost?.changed" class="dialog-description">确认后仅更新云桥对此地址和端口的信任，原密钥不再被云桥接受。</p>
+    <template #footer><el-button :disabled="testing" @click="unknownHost=null">取消</el-button><el-button type="primary" :loading="testing" @click="testConnection(true)">{{ unknownHost?.changed ? '确认更换并测试' : '信任并测试' }}</el-button></template>
   </AppDialog>
 </template>
 <style scoped>

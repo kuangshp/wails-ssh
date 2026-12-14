@@ -12,6 +12,7 @@ function singleLine(command: string): string | undefined {
 export class CommandHistoryCache {
   private entries = new Map<number, string[]>()
   private queues = new Map<number, Promise<unknown>>()
+  private forgotten = new Set<number>()
   private backend: HistoryBackend
   private changed: (profileId: number, commands: string[]) => void
 
@@ -38,16 +39,28 @@ export class CommandHistoryCache {
   }
 
   private publish(profileId: number, commands: string[]) {
+    if (this.forgotten.has(profileId)) return
     this.entries.set(profileId, commands)
     this.changed(profileId, commands)
   }
 
   private enqueue(profileId: number, action: () => Promise<void>): Promise<void> {
-    const pending = (this.queues.get(profileId) || Promise.resolve()).catch(() => {}).then(action)
+    if (this.forgotten.has(profileId)) return Promise.resolve()
+    const pending = (this.queues.get(profileId) || Promise.resolve()).catch(() => {}).then(async () => {
+      if (this.forgotten.has(profileId)) return
+      try { await action() } catch (error) { if (!this.forgotten.has(profileId)) throw error }
+    })
     this.queues.set(profileId, pending)
     // Retain only pending operations; failures must not block later history writes.
     void pending.then(() => this.release(profileId, pending), () => this.release(profileId, pending))
     return pending
+  }
+
+  forget(profileId: number) {
+    this.forgotten.add(profileId)
+    this.entries.delete(profileId)
+    this.queues.delete(profileId)
+    this.changed(profileId, [])
   }
 
   private release(profileId: number, pending: Promise<unknown>) {

@@ -50,3 +50,20 @@ test('failed writes remain retryable and non-command input is not stored', async
   for (const input of [' secret', 'one\ntwo', '\x1b[A', '', '  ']) await cache.record(1, input)
   assert.deepEqual(saved, ['pwd'])
 })
+
+test('deleting a profile clears history and prevents pending reads and queued writes from restoring it', async () => {
+  let release!: (commands: string[]) => void
+  const pending = new Promise<string[]>(resolve => { release = resolve })
+  const visible = new Map<number, string[]>()
+  const saved: number[] = []
+  const cache = new CommandHistoryCache({ load: async id => id === 1 ? pending : ['other history'], save: async id => { saved.push(id) } }, (id, commands) => { visible.set(id, commands) })
+  const reading = cache.load(1)
+  await Promise.resolve()
+  const writing = cache.record(1, 'secret command')
+  cache.forget(1)
+  release(['deleted history'])
+  await Promise.all([reading, writing, cache.load(1), cache.record(1, 'late command'), cache.load(2)])
+  assert.deepEqual(visible.get(1), [])
+  assert.deepEqual(visible.get(2), ['other history'])
+  assert.deepEqual(saved, [])
+})

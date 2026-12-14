@@ -58,6 +58,8 @@ export function RecordCommand(arg1:number,arg2:string):Promise<void>;
 
 export function RenameRemote(arg1:string,arg2:string,arg3:string):Promise<void>;
 
+export function ReplaceHostKey(arg1:string,arg2:number,arg3:string,arg4:Array<string>):Promise<void>;
+
 export function ResizeTerminal(arg1:string,arg2:number,arg3:number):Promise<void>;
 
 export function ResolveConflict(arg1:string,arg2:string):Promise<void>;
